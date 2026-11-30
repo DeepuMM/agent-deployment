@@ -13,6 +13,10 @@ resource "terraform_data" "validated" {
       error_message = "Shared policy fragment(s) for tools missing on the gateway: ${join(", ", setsubtract(local.fragments, local.deployed))}. Run the ai-gateway repository's gateway-policy-deployment workflow for this environment first."
     }
     precondition {
+      condition     = local.backend_auth != "managed_identity" || contains(local.named_values, "apim-identity-client-id")
+      error_message = "Named value apim-identity-client-id is missing on the gateway (which identity APIM calls the tool's backend with). Run the ai-gateway repository's gateway-policy-deployment workflow for this environment first."
+    }
+    precondition {
       condition     = try(local.t.name, "") == var.tool && can(regex("^[a-z0-9][a-z0-9-]{1,40}$", var.tool)) && try(local.t.type, "") == "mcp"
       error_message = "tool.yaml: name must match the folder (lowercase letters, digits, hyphens) and type must be mcp."
     }

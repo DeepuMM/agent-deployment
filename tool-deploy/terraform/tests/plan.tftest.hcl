@@ -25,7 +25,8 @@ mock_provider "azurerm" {
 
 mock_provider "azapi" {
   mock_data "azapi_resource_list" {
-    defaults = { output = { value = [{ name = "tool-caller" }, { name = "tool-route" }] } }
+    # Fragments and named values on the gateway (one list serves both lists in these tests).
+    defaults = { output = { value = [{ name = "tool-caller" }, { name = "tool-route" }, { name = "apim-identity-client-id" }] } }
   }
 }
 
@@ -74,10 +75,12 @@ run "backend_identity_and_path" {
     condition = alltrue([for s in [
       "<rewrite-uri template=\"/stream\" copy-unmatched-params=\"true\" />",
       "<authentication-managed-identity resource=\"api://kb-fixture\" />",
+      "<authentication-managed-identity resource=\"api://kb-fixture\" client-id=\"{{apim-identity-client-id}}\" />",
+      "&quot;{{apim-identity-client-id}}&quot; != &quot;system&quot;",
       "{{ks-tool-kb-owner-kb-search}}", "value=\"kb_search|kb_update\"", "@(30)",
       "fragment-id=\"tool-caller\"", "fragment-id=\"tool-route\"", "<forward-request buffer-response=\"false\" />",
     ] : strcontains(azurerm_api_management_api_policy.tool.xml_content, s)])
-    error_message = "The policy: kill switch, exposed tools, rate, backend path and identity, streaming."
+    error_message = "The policy: kill switch, exposed tools, rate, backend path and identity (system- or user-assigned), streaming."
   }
 }
 
@@ -97,6 +100,18 @@ run "rejects_missing_fragments" {
   override_data {
     target = data.azapi_resource_list.policy_fragments
     values = { output = { value = [{ name = "tool-caller" }] } }
+  }
+
+  expect_failures = [terraform_data.validated]
+}
+
+run "requires_the_apim_identity_named_value" {
+  command = plan
+
+  # A tool whose backend takes APIM's identity needs the named value apim-identity-client-id on the gateway.
+  override_data {
+    target = data.azapi_resource_list.named_values[0]
+    values = { output = { value = [{ name = "ks-gateway-all" }] } }
   }
 
   expect_failures = [terraform_data.validated]
