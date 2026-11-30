@@ -155,7 +155,7 @@ The pipeline identity (one per environment) needs:
 | **Storage Blob Data Contributor** | the Terraform state container | onboarding and tool state |
 | Federated credential | the identity, trusting `repo:<owner>@<id>/agent-deployment@<id>:environment:<env>` | GitHub OIDC sign-in |
 
-Set up by the gateway repository, not here: APIM's managed identity has **Foundry User** on the agent account (so the
+Set up by the gateway repository, not here: APIM's managed identity (system-assigned, or the user-assigned one in the gateway's `APIM_IDENTITY_CLIENT_ID`) has **Foundry User** on the agent account (so the
 gateway can call the agents) and the custom role **Foundry Agent User Identity Impersonation** there (so it can pass
 the caller's identity to hosted agents); the Foundry projects' own identities need no role (they only call the
 gateway). In test, `id-promptops-pipeline` has Contributor on the resource group, which covers the Contributor-level
@@ -497,7 +497,7 @@ tests_file: tests.yaml
 | Setting | Meaning |
 |---|---|
 | `backend.auth: none` | public server, or one that authenticates the call some other way; the agent's token never reaches it either way |
-| `backend.auth: managed_identity` | the gateway calls the backend with **APIM's managed identity** for `backend.audience`. The owning team grants that identity access on its backend (an app role, or a role on the Azure resource); the pipeline doesn't grant it, and the tool tests show whether it works |
+| `backend.auth: managed_identity` | the gateway calls the backend with **APIM's managed identity** for `backend.audience`: its system-assigned identity, or the user-assigned one the gateway environment names in `APIM_IDENTITY_CLIENT_ID` (named value `apim-identity-client-id`: `systemAssigned` or that client ID, ai-gateway; the plan stops if that named value is missing). The owning team grants that identity access on its backend (an app role, or a role on the Azure resource); the pipeline doesn't grant it, and the tool tests show whether it works |
 | `tools[].impact` | `read`: no side effects. `write`: changes data, sends something or costs money; agents need approval to call it (below) |
 | `shared_with` | the Foundry projects that may **connect** to the tool: project names in this environment's agent account (e.g. `hr-assistant`), or a full Foundry project resource ID for another account. They don't need to be in this repository. The owner's own Foundry project always may. Consumers' onboarding refuses a project that isn't listed. Each **call** is still authorized per agent (the role, below) |
 
