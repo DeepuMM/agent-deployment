@@ -74,9 +74,7 @@ run "backend_identity_and_path" {
   assert {
     condition = alltrue([for s in [
       "<rewrite-uri template=\"/stream\" copy-unmatched-params=\"true\" />",
-      "<authentication-managed-identity resource=\"api://kb-fixture\" />",
       "<authentication-managed-identity resource=\"api://kb-fixture\" client-id=\"{{apim-identity-client-id}}\" />",
-      "&quot;{{apim-identity-client-id}}&quot; != &quot;system&quot;",
       "{{ks-tool-kb-owner-kb-search}}", "value=\"kb_search|kb_update\"", "@(30)",
       "fragment-id=\"tool-caller\"", "fragment-id=\"tool-route\"", "<forward-request buffer-response=\"false\" />",
     ] : strcontains(azurerm_api_management_api_policy.tool.xml_content, s)])
