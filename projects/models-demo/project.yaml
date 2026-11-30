@@ -20,7 +20,7 @@ models:
   allowed:
     - name: gpt-5.4-mini
       tokens_per_minute: 20000             # share of the model's 250,000 TPM in test
-      tokens_per_day: 500000
+      tokens_per_day: 2000000              # raised from 500,000 for the live-evaluation demo (judge calls share this budget)
 
 # Tools this project's agents may use: <owner project>/<tool>, published by the owner's tool-deploy pipeline and shared
 # with this project's Foundry project. Use-case onboarding creates the connection.
