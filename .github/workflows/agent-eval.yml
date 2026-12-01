@@ -80,6 +80,7 @@ jobs:
       APIM_RESOURCE_GROUP: ${{ vars.APIM_RESOURCE_GROUP }}
       APIM_NAME: ${{ vars.APIM_NAME }}
       FOUNDRY_ACCOUNT: ${{ vars.FOUNDRY_ACCOUNT }}
+      TELEMETRY_WORKSPACE_ID: ${{ vars.TELEMETRY_WORKSPACE_ID }}   # App Insights' workspace: custom evaluators reading telemetry
     steps:
       - uses: actions/checkout@v4
       - uses: ./.github/actions/setup

@@ -26,6 +26,10 @@ evaluators:
   # in the pipeline (deepeval shape: path + kwargs) ---------------------------------------------------------------
   - {name: reply-format,        type: custom,  path: evaluators.custom.reply_format.ReplyFormatMetric, kwargs: {threshold: 1.0}}
   - {name: language-tone,       type: custom,  path: eval.custom.llm_judges.LanguageAndToneMetric,    kwargs: {threshold: 3}}
+  # the call itself: what Foundry recorded (tokens, latency) and the call's telemetry (gateway path)
+  - {name: token-budget,        type: custom,  path: evaluators.custom.run_checks.TokenBudgetMetric,   kwargs: {max_total_tokens: 2000}}
+  - {name: latency-budget,      type: custom,  path: evaluators.custom.run_checks.LatencyBudgetMetric, kwargs: {max_ms: 8000}}
+  - {name: gateway-path,        type: custom,  path: evaluators.custom.run_checks.GatewayPathMetric}
 
 gate:
   min_pass_rate:                               # share of rows that must pass, per evaluator
@@ -34,6 +38,7 @@ gate:
     link-match: 0.9
     transfer-match: 1.0
     violence: 1.0
+    gateway-path: 1.0
   max_regression: 0.1                          # no evaluator may drop more than this against the previous run
 
 publish_custom_to_foundry: true                # store the pipeline's custom scores in Foundry as their own run

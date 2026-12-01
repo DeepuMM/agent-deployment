@@ -16,7 +16,8 @@ evals.yaml (schema 2) paths: `source` under evaluators/ is the shared library at
 relative to the agent's folder; a custom `path` starting with `evaluators.` is the shared library, anything else is a
 module under the agent's folder (eval.custom.x.Y = <agent>/eval/custom/x.py). See evaluators/README.md.
 
-Environment: FOUNDRY_ACCOUNT (agent account); APIM_* to find the served version (report). Sign-in: Azure CLI; Foundry
+Environment: FOUNDRY_ACCOUNT (agent account); APIM_* to find the served version (report);
+TELEMETRY_WORKSPACE_ID (optional) for custom evaluators that read the call's telemetry. Sign-in: Azure CLI; Foundry
 User on the Foundry project. Needs azure-ai-projects 2.11 (scripts/requirements-eval.txt), in its own environment.
 """
 import glob
@@ -265,6 +266,82 @@ def rates_of(run):
 
 
 # ----------------------------------------------------------------------------- custom evaluators (in the pipeline)
+def make_case(row, di, sample, text):
+    """What a custom evaluator's measure(case) receives: the dataset row (nested, as in the repository), the agent's
+    answer, what Foundry recorded about the call, and the call's telemetry. See evaluators/README.md."""
+    def listed(key):
+        v = di.get(key)
+        if isinstance(v, str):
+            try:
+                v = json.loads(v)
+            except ValueError:
+                v = []
+        return v or []
+    return dict(row,
+                response=text, reply=parse_reply(text),
+                agent_name=di.get("agent_name"), agent_version=di.get("agent_version"),
+                response_id=di.get("response_id"), conversation_id=di.get("conversation_id"),
+                trace_id=di.get("trace_id"),
+                tool_calls=listed("sample.tool_calls"), tool_definitions=listed("sample.tool_definitions"),
+                output_items=listed("sample.output_items"),
+                usage=sample.get("usage") or {}, latency_ms=sample.get("latency_ms"),
+                telemetry=Telemetry(di.get("trace_id")))
+
+
+class Telemetry:
+    """The call's trace in the platform's App Insights (Log Analytics workspace TELEMETRY_WORKSPACE_ID): the agent
+    span, the model call with its tokens, the gateway request and its Content Safety checks, tool calls. Read only when
+    an evaluator asks; the pipeline identity needs Log Analytics Reader on the workspace."""
+    _cache = {}
+
+    def __init__(self, trace_id):
+        self.trace_id = trace_id
+
+    def kql(self, query):
+        """Any KQL query on the workspace (Log Analytics table names: AppDependencies, AppRequests, AppTraces, ...)."""
+        ws = os.environ.get("TELEMETRY_WORKSPACE_ID")
+        if not ws:
+            raise RuntimeError("telemetry is not configured (GitHub environment variable TELEMETRY_WORKSPACE_ID)")
+        token = cred.get_token("https://api.loganalytics.io/.default").token
+        r = requests.post(f"https://api.loganalytics.io/v1/workspaces/{ws}/query", json={"query": query},
+                          headers={"Authorization": f"Bearer {token}"}, timeout=120)
+        if r.status_code != 200:
+            raise RuntimeError(f"telemetry query failed: {r.status_code} {r.text[:200]}")
+        t = r.json()["tables"][0]
+        cols = [c["name"] for c in t["columns"]]
+        return [dict(zip(cols, row)) for row in t["rows"]]
+
+    def spans(self, wait_seconds=300):
+        """Every span of this call, oldest first: {time, type, name, duration_ms, success, result_code, role,
+        properties}. Telemetry arrives a few minutes after the call: waits until the span count stops growing."""
+        if not self.trace_id:
+            return []
+        if self.trace_id in self._cache:
+            return self._cache[self.trace_id]
+        query = (f"union AppDependencies, AppRequests, AppExceptions | where TimeGenerated > ago(2d) and "
+                 f"OperationId == '{self.trace_id}' | project TimeGenerated, Type, Name, DurationMs, Success, "
+                 f"ResultCode, AppRoleName, Properties | order by TimeGenerated asc")
+        names = {"TimeGenerated": "time", "Type": "type", "Name": "name", "DurationMs": "duration_ms",
+                 "Success": "success", "ResultCode": "result_code", "AppRoleName": "role", "Properties": "properties"}
+        end, last = time.time() + wait_seconds, None
+        while True:
+            rows = self.kql(query)
+            if (rows and last is not None and len(rows) == len(last)) or time.time() > end:
+                break
+            last = rows
+            time.sleep(20)
+        rows = [{names.get(k, k): v for k, v in row.items()} for row in rows]
+        for row in rows:
+            if isinstance(row.get("properties"), str):
+                try:
+                    row["properties"] = json.loads(row["properties"])
+                except ValueError:
+                    pass
+        self._cache[self.trace_id] = rows
+        return rows
+
+
+
 def custom_class(a, path):
     """evaluators.* from the shared library; anything else is a file under the agent's folder, loaded under its own
     module name so two agents' eval/custom/x.py never collide."""
@@ -371,7 +448,7 @@ def evaluate_agent(project, oai, a, version, mode):
             di = it.get("datasource_item") or {}
             item = di.get("item") or di
             text = answer_text(it)
-            case = dict(by_id.get(item.get("id"), item), response=text, reply=parse_reply(text))
+            case = make_case(by_id.get(item.get("id"), item), di, it.get("sample") or {}, text)
             cases.append(case)
             for res in it.get("results") or []:
                 err = (res.get("sample") or {}).get("error") if isinstance(res.get("sample"), dict) else None

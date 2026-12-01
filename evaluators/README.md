@@ -13,8 +13,8 @@ projects/<project>/agents/<agent>/
   eval/rubric/*.md           rubric briefs
   eval/custom/*.py           the agent's own custom evaluators
 evaluators/                  shared library, reused by any agent (platform-owned)
-  code/*.py                  action-match, link-match, transfer-match (the reply contract, section 4)
-  custom/*.py                reply-format
+  code/*.py                  action-match, link-match, transfer-match (the reply contract, section 4), tools-match
+  custom/*.py                reply-format; token-budget, latency-budget, gateway-path (the call and its telemetry)
 ```
 
 ## Shared and agent evaluators
@@ -65,6 +65,142 @@ replace the other's version.
 
 **Adding one.** For one agent's domain, put it in the agent's `eval/` folder. When a second agent needs the same check,
 move it to `evaluators/` with a `platform-` ref and point both agents at it.
+
+## Writing evaluators
+
+Two kinds are written in Python: **code** evaluators run in Foundry's sandbox, **custom** evaluators run in the pipeline.
+Both see the agent's answer and what happened during the call; only custom evaluators can read telemetry or call a model.
+
+| Use | When |
+|---|---|
+| `code` | a deterministic check of the answer or tool calls (exact action, links, tools called, format); results show in Foundry next to the judges |
+| `custom` | anything that needs more: the call's telemetry (gateway path, spans, errors), tokens and latency, a model call with your own prompt and logic, packages the sandbox lacks, or an existing deepeval metric |
+| `prompt` | an LLM judgement that fits one prompt (no Python) |
+
+### What each one receives
+
+The same agent call, seen from both kinds (one row of the dataset, after Foundry called the agent):
+
+| Information | Code evaluator: `grade(sample, item)` | Custom evaluator: `measure(case, llm)` |
+|---|---|---|
+| the dataset row | `item["id"]`, `item["query"]`, `item["ground_truth"]`; nested fields as JSON strings (`json.loads(item["expected"])`) | `case["id"]`, `case["query"]`, `case["ground_truth"]`, `case["expected"]` (a dict), `case["tags"]`, `case["metadata"]` |
+| the answer | `item["response"]` (text) | `case["response"]` (text), `case["reply"]` (the reply parsed as JSON, `{}` when it is not) |
+| tool calls | `item["sample.tool_calls"]` (JSON string or list) | `case["tool_calls"]` (list) |
+| tools the agent had | `item["sample.tool_definitions"]` | `case["tool_definitions"]` |
+| the whole exchange | `item["sample.output_items"]` (system, assistant and tool messages) | `case["output_items"]` |
+| agent and call ids | `item["agent_name"]`, `item["agent_version"]`, `item["response_id"]`, `item["conversation_id"]`, `item["trace_id"]` | `case[...]`, the same names |
+| token usage | not available | `case["usage"]`: `{"prompt_tokens", "completion_tokens", "total_tokens", "cached_tokens"}` |
+| latency | not available | `case["latency_ms"]` |
+| telemetry | not available (the sandbox has no network) | `case["telemetry"].spans()`, `case["telemetry"].kql(query)` |
+| a model | not available (use a `prompt` evaluator) | `llm(prompt) -> text`: the eval config's `judge_model`, through the gateway |
+
+`sample` is empty for agent runs: read everything from `item`.
+
+A tool call, as both receive it (`docs-assistant` searching Microsoft Learn):
+
+```json
+[
+  {"role": "assistant", "content": [{"type": "tool_call", "tool_call_id": "mcp_0e6d…", "name": "microsoft_docs_search",
+                                     "arguments": {"query": "Azure API Management overview"}}]},
+  {"role": "tool", "tool_call_id": "mcp_0e6d…", "content": [{"type": "tool_result", "tool_result": "{\"results\": [...]}"}]}
+]
+```
+
+### A code evaluator
+
+File `evaluators/code/<name>.py` (shared) or `eval/code/<name>.py` (the agent's own), one function:
+
+```python
+import json
+
+
+def grade(sample: dict, item: dict) -> float:
+    """Did the agent call every tool the row expects? (evaluators/code/tools_match.py)"""
+    expected = json.loads(item.get("expected") or "{}")
+    wanted = set(expected.get("tools") or [])
+    if not wanted:
+        return 1.0
+    calls = item.get("sample.tool_calls") or []
+    calls = json.loads(calls) if isinstance(calls, str) else calls
+    called = {p["name"] for m in calls for p in m.get("content") or [] if p.get("type") == "tool_call"}
+    return len(wanted & called) / len(wanted)
+```
+
+- Return a number from 0 to 1. The row passes when it reaches the evaluator's `threshold` in `evals.yaml`.
+- Standard library plus numpy, pandas, scikit-learn, rapidfuzz, pydantic and similar; no network, no model calls.
+- Nested row fields arrive as JSON strings; parse them, and never let a missing field raise (an exception is a grader
+  error for that row, not a score).
+- `evals.yaml`: `{name: tools-match, type: code, ref: platform-tools-match, source: evaluators/code/tools_match.py, threshold: 1.0}`.
+- Try it locally: `grade({}, {"response": "...", "expected": json.dumps({...}), "sample.tool_calls": [...]})`.
+
+### A custom evaluator
+
+File `evaluators/custom/<module>.py` (shared) or `eval/custom/<module>.py` (the agent's own), one class per evaluator,
+the same shape as a deepeval metric:
+
+```python
+class TokenBudgetMetric:
+    """Passes when the call stays within max_total_tokens (evaluators/custom/run_checks.py)."""
+
+    def __init__(self, threshold=1.0, max_total_tokens=4000, **_):    # kwargs from evals.yaml
+        self.threshold, self.limit = threshold, max_total_tokens
+        self.score, self.reason, self.success = 0.0, "", False
+
+    def measure(self, case, llm=None):
+        total = case["usage"].get("total_tokens", 0)
+        self.score = 1.0 if total <= self.limit else 0.0
+        self.reason = f"{total} tokens; budget {self.limit}"            # shown in the summary and in Foundry
+        self.success = self.score >= self.threshold
+        return self.score
+```
+
+- `measure` sets `score`, `reason` and `success`; `success` decides whether the row passes.
+- `evals.yaml`: `{name: token-budget, type: custom, path: evaluators.custom.run_checks.TokenBudgetMetric, kwargs: {max_total_tokens: 2000}}`.
+- A new instance is made for every row. An exception fails that row, with the error as its reason.
+- Packages: those in `scripts/requirements-eval.txt` (add what the evaluator needs there).
+- A model judgement: `llm("...prompt...")` returns the judge model's text (see `eval/custom/llm_judges.py`).
+
+**Telemetry.** `case["telemetry"].spans()` returns every span of this call from the platform's App Insights, oldest
+first, as `{time, type, name, duration_ms, success, result_code, role, properties}`:
+
+| Span (`name`) | `type`, `role` | What it is | Useful `properties` / fields |
+|---|---|---|---|
+| `invoke_agent <agent>:<version>` | `AppDependencies`, `responsesapi` | the agent's turn | `gen_ai.agent.name`, `gen_ai.agent.version`, `gen_ai.input.messages`, `gen_ai.output.messages`, `gen_ai.tool.definitions` |
+| `chat <model>` | `AppDependencies`, `responsesapi` | the agent's model turn (one span can cover several model calls) | `gen_ai.request.model`, `gen_ai.usage.input_tokens`, `gen_ai.usage.output_tokens`, `gen_ai.response.finish_reasons` |
+| `execute_tool <server>.<tool>` | `AppDependencies`, `responsesapi` | each tool call | `gen_ai.tool.name`, `gen_ai.tool.call.arguments`, `gen_ai.tool.call.result` |
+| `POST /models/<project>/deployments/<model>/chat/completions` | `AppRequests`, `apim-...` | each model call arriving at the AI gateway | `result_code`, `duration_ms` |
+| `POST /contentsafety/text:shieldPrompt`, `.../text:analyze` | `AppDependencies`, `apim-...` | the gateway's Content Safety checks of that call | `success`, `duration_ms` |
+| `POST /tools/<project>/<tool>/mcp` | `AppRequests`, `apim-...` | each tool request arriving at the gateway | `result_code` |
+
+```python
+class GatewayPathMetric:                     # evaluators/custom/run_checks.py, simplified
+    def measure(self, case, llm=None):
+        spans = case["telemetry"].spans()
+        calls = [s for s in spans if s["type"] == "AppRequests" and s["role"].startswith("apim-")
+                 and "/models/" in s["name"]]                               # model calls at the gateway
+        shield = sum("text:shieldPrompt" in s["name"] for s in spans)
+        analyze = sum("text:analyze" in s["name"] for s in spans)
+        ok = calls and shield >= len(calls) and analyze >= len(calls)
+        ...
+```
+
+- Telemetry arrives a few minutes after the call; `spans()` waits (up to 5 minutes) until the count stops growing.
+- `case["telemetry"].kql(query)` runs any query on the workspace (tables `AppDependencies`, `AppRequests`,
+  `AppTraces`, `AppExceptions`, ...); filter on `OperationId == case["trace_id"]` for this call.
+- Needs the GitHub environment variable `TELEMETRY_WORKSPACE_ID` (the App Insights workspace) and **Log Analytics
+  Reader** on that workspace for the pipeline identity. Without them, evaluators that read telemetry fail their rows.
+- Spans hold the prompt and answer text (`gen_ai.input.messages`, `gen_ai.output.messages`): evaluators may read them,
+  but must not copy them into `reason`.
+
+Try a custom evaluator locally (Azure CLI sign-in; for telemetry, Log Analytics Reader and `TELEMETRY_WORKSPACE_ID`):
+
+```python
+import sys; sys.path[:0] = ["scripts", "."]
+import eval_pipeline as e
+from evaluators.custom.run_checks import GatewayPathMetric
+case = e.make_case({"id": "x", "query": "..."}, {"trace_id": "<trace id from a Foundry result row>"}, {}, "answer")
+m = GatewayPathMetric(); m.measure(case); print(m.score, m.reason)
+```
 
 ## 1. Dataset row (golden set)
 
@@ -177,8 +313,8 @@ Fields of an evaluator entry:
 | `builtin` | Foundry | none | Microsoft evaluator, for example `builtin.relevance`, `builtin.violence` | 1–5 (safety 0–7) |
 | `prompt` | Foundry, judge model through the gateway | `eval/prompt/<name>.md` | a judge prompt with `{{query}}`, `{{response}}`, `{{ground_truth}}`, ending with the JSON output `{"result": <1-5>, "reason": "..."}` | 1–5 |
 | `rubric` | Foundry, judge model through the gateway | `eval/rubric/<name>.md` | a plain-text brief; Foundry generates weighted criteria from it once. Tone and form only, never facts: the rubric does not see the ground truth | 0–1 |
-| `code` | Foundry's Python sandbox | `evaluators/code/<name>.py` | `def grade(sample: dict, item: dict) -> float`, returning 0–1. Reads the agent's answer from the last assistant entry of `sample["output"]` and the expected outcome from `item["expected"]` (a JSON string in Foundry). No network; numpy, pandas, scikit-learn, rapidfuzz, pydantic and similar only | 0–1 |
-| `custom` | the pipeline | `evaluators/custom/<module>.py` or `eval/custom/<module>.py` | a deepeval-style class: `__init__(threshold, **kwargs)`, `measure(case, llm=None)`, then `.score`, `.reason`, `.success`. `case` holds `id`, `query`, `ground_truth`, `expected`, `response` and the parsed `reply`; `llm` is a callable to the judge model through the gateway | any |
+| `code` | Foundry's Python sandbox | `evaluators/code/<name>.py` | `def grade(sample: dict, item: dict) -> float`, returning 0–1. For agent runs everything is in `item`: the answer (`item["response"]`), tool calls, the expected outcome (`item["expected"]`, a JSON string). No network. See "Writing evaluators" | 0–1 |
+| `custom` | the pipeline | `evaluators/custom/<module>.py` or `eval/custom/<module>.py` | a deepeval-style class: `__init__(threshold, **kwargs)`, `measure(case, llm=None)`, then `.score`, `.reason`, `.success`. `case` holds the row, the answer, tool calls, tokens, latency and the call's telemetry; `llm` calls the judge model through the gateway. See "Writing evaluators" | any |
 
 Example prompt judge (`eval/prompt/answer-correctness.md`):
 
@@ -283,7 +419,8 @@ being released. The live evaluation rule (sampled scoring of production answers)
 - Rows sent to Foundry must be flat (section 1).
 - Code evaluators run through the evals API of their `deployment_name`, which the AI gateway does not offer: they use a
   deployment inside the project. They call no model.
-- For agent runs the answer is in the last assistant entry of `sample.output`; `output_text` is empty.
+- For agent runs a code evaluator's `sample` is empty: the answer, tool calls and ids are in `item` (`response`,
+  `sample.tool_calls`, `trace_id`, ...). In the run's results the answer is the last assistant entry of `sample.output`.
 - A rubric without the ground truth must judge tone and form only; a brief that mentions facts makes it penalise correct
   facts it cannot check.
 - Rubric generation always adds a `general_quality` criterion ("other important quality factors", always applicable)
