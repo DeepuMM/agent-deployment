@@ -1,0 +1,18 @@
+# Prompt agent for the target eval schema (branch poc/eval-target-schema): a fictional Contoso Bank help assistant that
+# replies with a JSON contract (answer, action, links, transfer_code), evaluated by the evaluation section
+# (scripts/eval_pipeline.py) because evals.yaml has schema: 2.
+name: eval-poc-agent
+display_name: Eval POC agent
+description: "POC agent for the target eval schema (fictional Contoso Bank); branch poc/eval-target-schema"
+owner: ai-platform-team
+model: platform-models/gpt-5.4-mini
+instructions_file: instructions.md
+access: [gateway]
+
+gateway:
+  rate_limit_per_minute: 30
+  quota_per_day: 500
+
+docs_file: docs.md
+tests_file: tests.yaml
+evals_file: evals.yaml

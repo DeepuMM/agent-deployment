@@ -552,6 +552,80 @@ def validate_tools(n, p):
     return errors
 
 
+EVAL_TYPES = {"builtin", "prompt", "rubric", "code", "custom"}
+
+
+def validate_evals_v2(scope, folder, ev):
+    """evals.yaml with schema: 2 (evaluators/README.md). Paths under evaluators/ are the shared library at the
+    repository root, others are relative to the agent's folder."""
+    errors = []
+
+    def path(rel):
+        return os.path.join(ROOT, rel) if rel.startswith("evaluators/") else os.path.join(folder, rel)
+
+    if not ev.get("judge_model"):
+        errors.append(f"{scope}: evals judge_model is required")
+    rows, ids = 0, set()
+    for ds in ev.get("datasets") or []:
+        f = path(ds.get("path") or "")
+        if not ds.get("name") or not os.path.isfile(f):
+            errors.append(f"{scope}: dataset {ds.get('name')!r}: name and an existing path are required")
+            continue
+        for i, line in enumerate(open(f, encoding="utf-8"), 1):
+            if not line.strip():
+                continue
+            try:
+                row = json.loads(line)
+            except ValueError:
+                errors.append(f"{scope}: {ds['path']}:{i}: not a JSON object")
+                continue
+            if not all(isinstance(row.get(k), str) and row[k].strip() for k in ("id", "query", "ground_truth")):
+                errors.append(f"{scope}: {ds['path']}:{i}: id, query and ground_truth are required")
+            elif row["id"] in ids:
+                errors.append(f"{scope}: {ds['path']}:{i}: id {row['id']!r} is used twice")
+            ids.add(row.get("id"))
+            exp = row.get("expected")
+            if exp is not None and not isinstance(exp, dict):
+                errors.append(f"{scope}: {ds['path']}:{i}: expected must be an object")
+            rows += 1
+    if not ev.get("datasets") or rows < 3:
+        errors.append(f"{scope}: the evaluation datasets need at least 3 rows")
+    names = set()
+    for e in ev.get("evaluators") or []:
+        name, kind = e.get("name"), e.get("type")
+        if not name or name in names:
+            errors.append(f"{scope}: every evaluator needs a unique name ({name!r})")
+        names.add(name)
+        if kind not in EVAL_TYPES:
+            errors.append(f"{scope}: evaluator {name}: type must be one of {sorted(EVAL_TYPES)}")
+            continue
+        if kind == "custom":
+            mod = (e.get("path") or "").rsplit(".", 1)[0]
+            f = os.path.join(ROOT if mod.startswith("evaluators.") else folder, *mod.split(".")) + ".py"
+            if "." not in (e.get("path") or "") or not os.path.isfile(f):
+                errors.append(f"{scope}: evaluator {name}: path must name a class in an existing module ({f})")
+            continue
+        if not e.get("ref") or (kind == "builtin") != str(e["ref"]).startswith("builtin."):
+            errors.append(f"{scope}: evaluator {name}: ref is required (builtin.<name> for builtin evaluators only)")
+        if kind != "builtin" and not os.path.isfile(path(e.get("source") or "")):
+            errors.append(f"{scope}: evaluator {name}: source {e.get('source')!r} not found")
+        if kind == "rubric" and not ev.get("rubric_generation_model"):
+            errors.append(f"{scope}: evaluator {name}: rubric_generation_model is required for rubric evaluators")
+        if kind == "prompt" and e.get("source") and os.path.isfile(path(e["source"])):
+            text = open(path(e["source"]), encoding="utf-8").read()
+            if "{{response}}" not in text or '"result"' not in text:
+                errors.append(f"{scope}: evaluator {name}: a prompt needs {{{{response}}}} and the JSON output "
+                              '{"result": ..., "reason": ...}')
+    if not names:
+        errors.append(f"{scope}: at least one evaluator is required")
+    for key, val in ((ev.get("gate") or {}).get("min_pass_rate") or {}).items():
+        if key != "default" and key not in names:
+            errors.append(f"{scope}: gate.min_pass_rate.{key}: no evaluator with that name")
+        if not isinstance(val, (int, float)) or not 0 < float(val) <= 1:
+            errors.append(f"{scope}: gate.min_pass_rate.{key} must be in (0, 1]")
+    return errors
+
+
 def validate(names):
     errors = []
     for n in names:
@@ -608,6 +682,8 @@ def validate(names):
             ev = a.get("evals") or {}
             if not ev:
                 errors.append(f"{n}/{an}: evals_file with a Foundry evaluation is required")
+            elif ev.get("schema") == 2:   # target eval schema: the evaluation section (scripts/eval_pipeline.py)
+                errors += validate_evals_v2(f"{n}/{an}", os.path.join(PROJECTS, n, "agents", a["folder"]), ev)
             else:
                 if len(ev.get("dataset") or []) < 3:
                     errors.append(f"{n}/{an}: the evaluation dataset needs at least 3 queries")
@@ -855,6 +931,9 @@ def evaluate(name):
         v = versions[a["name"]]
         if not v["new"]:
             print(f"{a['name']}: version {v['version']} already approved, evaluation not needed")
+            continue
+        if (a["evals"] or {}).get("schema") == 2:   # the evaluation section's step (scripts/eval_pipeline.py gate)
+            print(f"{a['name']}: target eval schema, evaluated by the evaluation section")
             continue
         ok, scores, report = run_gate(oai, a, v["version"])
         results[a["name"]] = {"version": v["version"], "passed": ok, "scores": scores, "report": report}

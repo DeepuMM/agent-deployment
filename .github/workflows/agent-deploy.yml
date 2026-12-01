@@ -13,7 +13,7 @@ name: agent-deploy
 
 on:
   push:
-    branches: [main]
+    branches: [main, poc/eval-target-schema]    # poc branch: evaluation section trial, dev only (never merged)
     tags: ["v*"]
     paths: ["projects/**", "!projects/*/tools/**", "templates/**"]
   pull_request:

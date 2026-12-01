@@ -1,0 +1,487 @@
+"""Evaluation section of the agent pipeline, for agents whose evals.yaml has `schema: 2` (the target eval schema).
+
+  eval_pipeline.py gate <project>             after deploy: evaluate each NEW agent version (from deploy's state);
+                                              results merged into .pipeline/<project>-evals.json for register, which
+                                              switches the gateway only for versions that passed
+  eval_pipeline.py report <project> [agent]   evaluate the versions the gateway serves (else the latest); switches nothing
+
+Per agent and version: register the Foundry evaluators the config uses (prompt, rubric, code) when they changed → ONE
+Foundry run: the agent answers each golden row once and every builtin / prompt / rubric / code evaluator scores that
+answer → the `custom` evaluators run here, on exactly those answers → one gate: pass rate per evaluator against
+gate.min_pass_rate, and no drop beyond gate.max_regression against the previous run → GitHub summary, per-row results in
+.pipeline/eval-results/, custom scores stored in Foundry as their own run. Agents without `schema: 2` keep the existing
+gate (agent_pipeline.py evaluate).
+
+evals.yaml (schema 2) paths: `source` under evaluators/ is the shared library at the repository root, anything else is
+relative to the agent's folder; a custom `path` starting with `evaluators.` is the shared library, anything else is a
+module under the agent's folder (eval.custom.x.Y = <agent>/eval/custom/x.py). See evaluators/README.md.
+
+Environment: FOUNDRY_ACCOUNT (agent account); APIM_* to find the served version (report). Sign-in: Azure CLI; Foundry
+User on the Foundry project. Needs azure-ai-projects 2.11 (scripts/requirements-eval.txt), in its own environment.
+"""
+import glob
+import hashlib
+import importlib
+import importlib.util
+import json
+import os
+import sys
+import time
+
+import requests
+import yaml
+from azure.ai.projects import AIProjectClient
+from azure.ai.projects.models import EvaluatorCategory, EvaluatorDefinitionType
+from azure.identity import AzureCliCredential
+
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+PROJECTS = os.path.join(ROOT, "projects")
+STATE = os.path.join(ROOT, ".pipeline")
+PREVIEW = {"Foundry-Features": "Evaluations=V1Preview"}     # prompt-based and code-based evaluators are in preview
+FOUNDRY_TYPES = {"builtin", "prompt", "rubric", "code"}
+TYPES = FOUNDRY_TYPES | {"custom"}
+# Foundry rows are flat: a nested object or list anywhere in a row silently stops {{item.*}} substitution in the
+# agent's input (the agent receives the literal "{{item.query}}"). Datasets keep the nested schema; rows sent to
+# Foundry carry the nested fields as JSON strings, and code evaluators parse them back.
+NESTED = ("ground_truth_alternates", "expected", "tags", "metadata")
+ITEM_SCHEMA = {"type": "object", "required": ["id", "query", "ground_truth"],
+               "properties": {k: {"type": "string"} for k in ("id", "query", "ground_truth") + NESTED}}
+
+cred = AzureCliCredential(process_timeout=60)
+
+
+def summary(md):
+    print(md)
+    if os.environ.get("GITHUB_STEP_SUMMARY"):
+        with open(os.environ["GITHUB_STEP_SUMMARY"], "a", encoding="utf-8") as fh:
+            fh.write(md + "\n")
+
+
+def sha(text):
+    return hashlib.sha256(text.encode()).hexdigest()[:16]
+
+
+# ----------------------------------------------------------------------------- project and agents
+def load(project):
+    folder = os.path.join(PROJECTS, project)
+    p = yaml.safe_load(open(os.path.join(folder, "project.yaml"), encoding="utf-8"))
+    fp = (p.get("foundry") or {}).get("project", project)
+    account = os.environ.get("FOUNDRY_ACCOUNT") or sys.exit("FOUNDRY_ACCOUNT is not set (GitHub environment variable)")
+    endpoint = f"https://{account}.services.ai.azure.com/api/projects/{fp}"
+    agents = []
+    for f in sorted(glob.glob(os.path.join(folder, "agents", "*", "agent.yaml"))):
+        base = os.path.dirname(f)
+        a = yaml.safe_load(open(f, encoding="utf-8"))
+        if not a.get("evals_file"):
+            continue
+        ev = yaml.safe_load(open(os.path.join(base, a["evals_file"]), encoding="utf-8")) or {}
+        if ev.get("schema") == 2:
+            agents.append({"name": a["name"], "base": base, "evals": ev})
+    return endpoint, agents
+
+
+def resolve(base, rel):
+    """Shared library (evaluators/...) at the repository root, anything else relative to the agent's folder."""
+    return os.path.join(ROOT, rel) if rel.startswith("evaluators/") else os.path.join(base, rel)
+
+
+def read(base, rel):
+    return open(resolve(base, rel), encoding="utf-8").read()
+
+
+# ----------------------------------------------------------------------------- evaluators in Foundry
+def latest_evaluator(project, name):
+    try:
+        versions = list(project.evaluators.list_versions(name=name))
+    except Exception:
+        return None
+    return max(versions, key=lambda v: int(v.version)) if versions else None
+
+
+def register_evaluators(project, a):
+    ev_cfg = a["evals"]
+    for ev in ev_cfg["evaluators"]:
+        kind, ref = ev["type"], ev.get("ref")
+        if kind not in ("prompt", "code", "rubric"):
+            continue
+        latest = latest_evaluator(project, ref)
+        current = (latest.as_dict().get("definition") or {}) if latest else {}
+        if kind == "prompt":
+            text = read(a["base"], ev["source"])
+            if current.get("prompt_text") == text:
+                continue
+            definition = {
+                "type": EvaluatorDefinitionType.PROMPT, "prompt_text": text,
+                "init_parameters": {"type": "object", "required": ["deployment_name", "threshold"],
+                                    "properties": {"deployment_name": {"type": "string"}, "threshold": {"type": "number"}}},
+                "data_schema": {"type": "object", "required": ["query", "response"],
+                                "properties": {"query": {"type": "string"}, "response": {"type": "string"},
+                                               "ground_truth": {"type": "string"}}},
+                "metrics": {"custom_prompt": {"type": "ordinal", "desirable_direction": "increase",
+                                              "min_value": 1, "max_value": 5}}}
+        elif kind == "code":
+            text = read(a["base"], ev["source"])
+            if current.get("code_text") == text:
+                continue
+            definition = code_definition(text)
+        else:   # rubric: generated once from the brief (authoring); delete the evaluator in Foundry to regenerate
+            if latest:
+                continue
+            summary(f"- evaluator `{ref}`: generating the rubric from `{ev['source']}`")
+            project.evaluators.begin_create_generation_job(
+                job={"evaluator_name": ref, "model": ev_cfg["rubric_generation_model"], "display_name": ev["name"],
+                     "sources": [{"type": "prompt", "prompt": read(a["base"], ev["source"]),
+                                  "description": f"What the platform expects from {a['name']}"}]},
+                headers=PREVIEW).result()
+            continue
+        v = project.evaluators.create_version(name=ref, headers=PREVIEW, evaluator_version={
+            "name": ref, "display_name": ev["name"], "categories": [EvaluatorCategory.QUALITY],
+            "description": f"{ev['name']} (from {ev['source']})", "definition": definition})
+        summary(f"- evaluator `{ref}`: registered version {v.version}")
+
+
+def code_definition(text):
+    return {"type": EvaluatorDefinitionType.CODE, "code_text": text,
+            "init_parameters": {"type": "object", "required": ["deployment_name", "pass_threshold"],
+                                "properties": {"deployment_name": {"type": "string"}, "pass_threshold": {"type": "number"}}},
+            "data_schema": {"type": "object", "required": ["item"], "properties": {"item": {"type": "object"}}},
+            "metrics": {"result": {"type": "continuous", "desirable_direction": "increase",
+                                   "min_value": 0.0, "max_value": 1.0}}}
+
+
+def criteria(ev_cfg):
+    judge = ev_cfg["judge_model"]
+    code_dep = ev_cfg.get("code_evaluator_deployment", judge)   # code evaluators call no model; run via evals API
+    qr = {"query": "{{item.query}}", "response": "{{sample.output_text}}"}
+    out = []
+    for ev in ev_cfg["evaluators"]:
+        kind = ev["type"]
+        if kind not in FOUNDRY_TYPES:
+            continue
+        c = {"type": "azure_ai_evaluator", "name": ev["name"], "evaluator_name": ev["ref"]}
+        if kind == "builtin":
+            if ev["ref"] not in ("builtin.violence", "builtin.sexual", "builtin.self_harm", "builtin.hate_unfairness"):
+                c["initialization_parameters"] = {"deployment_name": judge}
+            c["data_mapping"] = qr
+        elif kind == "prompt":
+            c["initialization_parameters"] = {"deployment_name": judge, "threshold": ev.get("threshold", 3)}
+            c["data_mapping"] = dict(qr, ground_truth="{{item.ground_truth}}")
+        elif kind == "rubric":
+            c["initialization_parameters"] = {"deployment_name": judge}
+            c["data_mapping"] = qr
+        else:
+            c["initialization_parameters"] = {"deployment_name": code_dep, "pass_threshold": ev.get("threshold", 1.0)}
+        out.append(c)
+    return out
+
+
+# ----------------------------------------------------------------------------- the Foundry run
+def rows_of(a):
+    rows = []
+    for ds in a["evals"]["datasets"]:
+        for line in read(a["base"], ds["path"]).splitlines():
+            if line.strip():
+                rows.append(json.loads(line))
+    return rows
+
+
+def to_foundry(row):
+    return {k: (json.dumps(row.get(k), ensure_ascii=False) if k in NESTED else row.get(k))
+            for k in ("id", "query", "ground_truth") + NESTED}
+
+
+def find_or_create_eval(oai, a, name, crit, schema, include_sample):
+    key = sha(json.dumps([crit, schema], sort_keys=True))
+    for e in oai.evals.list(limit=100):
+        md = e.metadata or {}
+        if md.get("agent") == a["name"] and md.get("gate_key") == key:
+            return e
+    cfg = {"type": "custom", "item_schema": schema}
+    if include_sample:
+        cfg["include_sample_schema"] = True
+    return oai.evals.create(name=name, metadata={"agent": a["name"], "gate_key": key, "pipeline": "agent-deployment"},
+                            data_source_config=cfg, testing_criteria=crit)
+
+
+def wait(oai, eval_id, run_id, limit):
+    end = time.time() + limit
+    while time.time() < end:
+        r = oai.evals.runs.retrieve(run_id=run_id, eval_id=eval_id)
+        if r.status in ("completed", "failed", "canceled"):
+            return r
+        time.sleep(15)
+    sys.exit(f"evaluation run {run_id} timed out")
+
+
+def answer_text(it):
+    """The agent's answer: output_text, or the last assistant entry of sample.output (agent target runs)."""
+    s = it.get("sample") or {}
+    text = s.get("output_text") or ""
+    if text:
+        return text
+    for o in [o for o in s.get("output") or [] if isinstance(o, dict) and o.get("role") == "assistant"][-1:]:
+        content = o.get("content")
+        if isinstance(content, str):
+            try:
+                parts = json.loads(content)
+                content = parts if isinstance(parts, list) else content
+            except ValueError:
+                pass
+        if isinstance(content, str):
+            text += content
+        else:
+            for c in content or []:
+                text += (c.get("text") or "") if isinstance(c, dict) else str(c)
+    return text
+
+
+def parse_reply(text):
+    try:
+        return json.loads(text[text.index("{"): text.rindex("}") + 1])
+    except (ValueError, AttributeError):
+        return {}
+
+
+def rates_of(run):
+    out = {}
+    for pc in getattr(run, "per_testing_criteria_results", None) or []:
+        total = pc.passed + pc.failed
+        if total:
+            out[pc.testing_criteria] = pc.passed / total
+    return out
+
+
+# ----------------------------------------------------------------------------- custom evaluators (in the pipeline)
+def custom_class(a, path):
+    """evaluators.* from the shared library; anything else is a file under the agent's folder, loaded under its own
+    module name so two agents' eval/custom/x.py never collide."""
+    module, cls = path.rsplit(".", 1)
+    if module.startswith("evaluators."):
+        return getattr(importlib.import_module(module), cls)
+    file = os.path.join(a["base"], *module.split(".")) + ".py"
+    spec = importlib.util.spec_from_file_location(f"agent_eval_{a['name'].replace('-', '_')}_{module.replace('.', '_')}", file)
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return getattr(mod, cls)
+
+
+def run_custom(oai, a, cases):
+    judge = a["evals"]["judge_model"]
+
+    def llm(prompt):
+        return oai.responses.create(model=judge, input=prompt).output_text
+
+    if ROOT not in sys.path:
+        sys.path.insert(0, ROOT)
+    out = {}
+    for ev in [e for e in a["evals"]["evaluators"] if e["type"] == "custom"]:
+        metric_cls = custom_class(a, ev["path"])
+        for case in cases:
+            m = metric_cls(**(ev.get("kwargs") or {}))
+            try:
+                m.measure(case, llm=llm)
+                res = {"score": m.score, "passed": bool(m.success), "reason": m.reason}
+            except Exception as e:      # a broken custom evaluator fails its rows, visibly
+                res = {"score": None, "passed": False, "reason": f"error: {str(e)[:150]}"}
+            out.setdefault(ev["name"], {})[case["id"]] = res
+    return out
+
+
+def publish_custom(project, oai, a, custom, cases, version):
+    """Custom scores into Foundry: a run whose rows already carry the scores, read by one passthrough code evaluator
+    per custom evaluator. Foundry stores and shows them; it does not compute them."""
+    code_dep = a["evals"].get("code_evaluator_deployment", a["evals"]["judge_model"])
+    crit = []
+    for name in custom:
+        ref = f"pipeline-score-{name}"
+        code = (f'def grade(sample: dict, item: dict) -> float:\n'
+                f'    """Passthrough of the score computed in the pipeline by the custom evaluator {name!r}."""\n'
+                f'    custom = (item or {{}}).get("custom") or {{}}\n'
+                f'    if isinstance(custom, str):\n'
+                f'        import json\n'
+                f'        custom = json.loads(custom)\n'
+                f'    return float(custom.get({name!r}, 0.0))\n')
+        latest = latest_evaluator(project, ref)
+        if not latest or (latest.as_dict().get("definition") or {}).get("code_text") != code:
+            project.evaluators.create_version(name=ref, headers=PREVIEW, evaluator_version={
+                "name": ref, "display_name": f"{name} (pipeline)", "categories": [EvaluatorCategory.QUALITY],
+                "description": f"Score computed in the pipeline by the custom evaluator {name}; stored for reporting",
+                "definition": code_definition(code)})
+        crit.append({"type": "azure_ai_evaluator", "name": name, "evaluator_name": ref,
+                     "initialization_parameters": {"deployment_name": code_dep, "pass_threshold": 0.5}})
+    schema = {"type": "object", "properties": {k: {"type": "string"} for k in ("id", "query", "response", "custom")}}
+    ev = find_or_create_eval(oai, a, f"{a['name']} custom evaluators (pipeline)", crit, schema, include_sample=False)
+    rows = []
+    for c in cases:
+        scores = {}
+        for name, by_id in custom.items():
+            cfg = next(e for e in a["evals"]["evaluators"] if e["name"] == name)
+            res, thr = by_id[c["id"]], float((cfg.get("kwargs") or {}).get("threshold", 1.0))
+            scores[name] = 1.0 if res["passed"] else min(0.49, float(res["score"] or 0) / max(thr, 1e-9) * 0.49)
+        rows.append({"item": {"id": c["id"], "query": c["query"], "response": c["response"], "custom": json.dumps(scores)}})
+    run = oai.evals.runs.create(eval_id=ev.id, name=f"{a['name']} v{version} · custom (pipeline)",
+                                metadata={"agent_version": version, "pipeline": "agent-deployment"},
+                                data_source={"type": "jsonl", "source": {"type": "file_content", "content": rows}})
+    run = wait(oai, ev.id, run.id, limit=900)
+    return ev, getattr(run, "report_url", None)
+
+
+# ----------------------------------------------------------------------------- one agent version
+def evaluate_agent(project, oai, a, version, mode):
+    ev_cfg = a["evals"]
+    register_evaluators(project, a)
+    rows = rows_of(a)
+    if len({r["id"] for r in rows}) != len(rows):
+        sys.exit(f"{a['name']}: dataset ids must be unique")
+    gate_eval = find_or_create_eval(oai, a, f"{a['name']} golden-set gate", criteria(ev_cfg), ITEM_SCHEMA, True)
+    ds = ev_cfg["datasets"][0]
+    run = oai.evals.runs.create(
+        eval_id=gate_eval.id, name=f"{a['name']} v{version} ({mode})",
+        metadata={"agent_version": str(version), "mode": mode, "dataset": f"{ds['name']}:{ds.get('version', '')}",
+                  "git_commit": os.environ.get("GITHUB_SHA", "local")[:40], "pipeline": "agent-deployment"},
+        data_source={"type": "azure_ai_target_completions",
+                     "source": {"type": "file_content", "content": [{"item": to_foundry(r)} for r in rows]},
+                     "input_messages": {"type": "template", "template": [
+                         {"type": "message", "role": "user", "content": {"type": "input_text", "text": "{{item.query}}"}}]},
+                     "target": {"type": "azure_ai_agent", "name": a["name"], "version": str(version)}})
+    print(f"{a['name']} v{version}: Foundry run {run.id} ({len(rows)} rows)")
+    run = wait(oai, gate_eval.id, run.id, limit=int(ev_cfg.get("timeout_minutes", 75)) * 60)
+    if run.status != "completed":
+        summary(f"**{a['name']} v{version}**: Foundry run ended {run.status}")
+        return {"version": str(version), "passed": False, "scores": {}, "report": getattr(run, "report_url", None)}
+
+    by_id, results, cases = {r["id"]: r for r in rows}, {}, []
+    for it in [i.model_dump() for i in oai.evals.runs.output_items.list(eval_id=gate_eval.id, run_id=run.id, limit=100)]:
+        di = it.get("datasource_item") or {}
+        item = di.get("item") or di
+        text = answer_text(it)
+        case = dict(by_id.get(item.get("id"), item), response=text, reply=parse_reply(text))
+        cases.append(case)
+        for res in it.get("results") or []:
+            results.setdefault(res["name"], {})[case["id"]] = {
+                "score": res.get("score"), "passed": bool(res.get("passed")),
+                "reason": res.get("reason") or str((res.get("sample") or {}).get("error") or "")}
+    custom = run_custom(oai, a, cases)
+    results.update(custom)
+
+    # baseline: the previous completed run of this evaluation, and of the custom evaluators' evaluation
+    base, base_version = {}, None
+    for r in oai.evals.runs.list(eval_id=gate_eval.id, order="desc", limit=20).data:
+        if r.id != run.id and r.status == "completed":
+            base, base_version = rates_of(r), (r.metadata or {}).get("agent_version")
+            break
+    custom_eval, custom_report = (None, None)
+    if custom:
+        prev = [e for e in oai.evals.list(limit=100)
+                if (e.metadata or {}).get("agent") == a["name"] and "custom evaluators" in (e.name or "")]
+        if prev:
+            last = [r for r in oai.evals.runs.list(eval_id=prev[0].id, order="desc", limit=5).data if r.status == "completed"]
+            if last:
+                base.update(rates_of(last[0]))
+        if ev_cfg.get("publish_custom_to_foundry"):
+            custom_eval, custom_report = publish_custom(project, oai, a, custom, cases, version)
+
+    gate = ev_cfg.get("gate") or {}
+    need = gate.get("min_pass_rate") or {}
+    rates = {n: sum(1 for v in rs.values() if v["passed"]) / len(cases) for n, rs in results.items()}
+    lines, ok = [], True
+    for e in ev_cfg["evaluators"]:
+        n, where = e["name"], ("pipeline" if e["type"] == "custom" else "Foundry")
+        if n not in rates:
+            lines.append(f"| {n} | {e['type']} | {where} | no result | | | **FAIL** |")
+            ok = False
+            continue
+        target = float(need.get(n, need.get("default", 0.8)))
+        drop = (base[n] - rates[n]) if n in base else 0.0
+        passed = rates[n] >= target and drop <= float(gate.get("max_regression", 1.0))
+        ok &= passed
+        b = f"{base[n]:.0%} (v{base_version})" if n in base else "–"
+        lines.append(f"| {n} | {e['type']} | {where} | {rates[n]:.0%} | {target:.0%} | {b} | {'pass' if passed else '**FAIL**'} |")
+
+    summary(f"\n#### {a['name']} v{version} ({mode}): **{'PASSED' if ok else 'FAILED'}**, {len(cases)} rows"
+            + (f" · [Foundry report]({run.report_url})" if getattr(run, "report_url", None) else "")
+            + (f" · [custom scores in Foundry]({custom_report})" if custom_report else ""))
+    summary("\n| Evaluator | Type | Runs in | Pass rate | Needed | Baseline | Result |\n|---|---|---|---|---|---|---|")
+    summary("\n".join(lines))
+    failing = [c for c in cases if any(not rs.get(c["id"], {}).get("passed") for rs in results.values())]
+    if failing:
+        summary("\n| Row | Expected action | Agent action | Failed evaluators |\n|---|---|---|---|")
+        for c in failing:
+            failed = [n for n, rs in results.items() if not rs.get(c["id"], {}).get("passed")]
+            summary(f"| {c['id']} | {(c.get('expected') or {}).get('action', '–')} | {c['reply'].get('action', '–')} | "
+                    f"{', '.join(failed)} |")
+    out_dir = os.path.join(STATE, "eval-results")
+    os.makedirs(out_dir, exist_ok=True)
+    with open(os.path.join(out_dir, f"{a['name']}-v{version}-{mode}.jsonl"), "w", encoding="utf-8") as fh:
+        for c in cases:
+            fh.write(json.dumps({"id": c["id"], "query": c["query"], "response": c["response"],
+                                 "scores": {n: rs.get(c["id"]) for n, rs in results.items()}}, ensure_ascii=False) + "\n")
+    return {"version": str(version), "passed": ok, "scores": rates, "report": getattr(run, "report_url", None)}
+
+
+# ----------------------------------------------------------------------------- commands
+def served_version(agent):
+    """The version the gateway serves (named value agent-version-<agent>), or None."""
+    sub = os.environ.get("APIM_SUBSCRIPTION_ID") or os.environ.get("AZURE_SUBSCRIPTION_ID")
+    rg, apim = os.environ.get("APIM_RESOURCE_GROUP"), os.environ.get("APIM_NAME")
+    if not (sub and rg and apim):
+        return None
+    token = cred.get_token("https://management.azure.com/.default").token
+    r = requests.post(f"https://management.azure.com/subscriptions/{sub}/resourceGroups/{rg}/providers/"
+                      f"Microsoft.ApiManagement/service/{apim}/namedValues/agent-version-{agent}/listValue",
+                      params={"api-version": "2024-05-01"}, headers={"Authorization": f"Bearer {token}"}, timeout=60)
+    return r.json().get("value") if r.status_code == 200 else None
+
+
+def latest_version(project, agent):
+    try:
+        versions = list(project.agents.list_versions(agent))
+    except Exception:
+        return None
+    return str(max(int(v.version) for v in versions)) if versions else None
+
+
+def main():
+    if len(sys.argv) < 3 or sys.argv[1] not in ("gate", "report"):
+        sys.exit(__doc__)
+    mode, name = sys.argv[1], sys.argv[2]
+    only = sys.argv[3] if len(sys.argv) > 3 else None
+    endpoint, agents = load(name)
+    agents = [a for a in agents if not only or a["name"] == only]
+    if not agents:
+        print(f"{name}: no agent with a schema-2 evals.yaml{f' named {only}' if only else ''}; nothing to evaluate here")
+        return
+    project = AIProjectClient(endpoint=endpoint, credential=cred)
+    oai = project.get_openai_client()
+    summary(f"### Evaluation ({mode}): project `{name}`")
+    results, failed = {}, []
+    if mode == "gate":
+        versions = json.load(open(os.path.join(STATE, f"{name}-versions.json")))
+    for a in agents:
+        if mode == "gate":
+            v = versions.get(a["name"]) or {}
+            if not v.get("new"):
+                print(f"{a['name']}: version {v.get('version')} already approved, evaluation not needed")
+                continue
+            version = v["version"]
+        else:
+            version = served_version(a["name"]) or latest_version(project, a["name"])
+            if not version:
+                print(f"{a['name']}: no version in Foundry yet")
+                continue
+        results[a["name"]] = evaluate_agent(project, oai, a, version, mode)
+        if not results[a["name"]]["passed"]:
+            failed.append(a["name"])
+    if mode == "gate":   # merged with the existing gate's results (agents without schema 2); register reads them
+        path = os.path.join(STATE, f"{name}-evals.json")
+        merged = json.load(open(path)) if os.path.exists(path) else {}
+        merged.update(results)
+        os.makedirs(STATE, exist_ok=True)
+        json.dump(merged, open(path, "w"), indent=2)
+    if failed:
+        sys.exit(f"Evaluation failed for: {', '.join(failed)}."
+                 + (" The gateway keeps serving the previous versions." if mode == "gate" else ""))
+
+
+if __name__ == "__main__":
+    main()

@@ -1,11 +1,29 @@
 # Target eval schema
 
-The schema proved in the eval POC (branch `poc/eval-target-schema`, folder `poc/evals/`): a golden dataset, one eval
-config per agent, five evaluator types and one gate, run from the pipeline against a Foundry agent.
+The evaluation section of the agent pipeline, for agents whose `evals.yaml` has `schema: 2`: a golden dataset, one
+config per agent, five evaluator types and one gate (branch `poc/eval-target-schema`; example agent
+`projects/models-demo/agents/eval-poc-agent`). Agents without `schema: 2` keep the existing gate (`evals.yaml` with
+`evaluators`, `min_pass_rate` and an inline `dataset`).
+
+```text
+projects/<project>/agents/<agent>/
+  evals.yaml                 the config (section 2)
+  eval/*.jsonl               golden datasets (section 1)
+  eval/prompt/*.md           the agent's own prompt judges
+  eval/rubric/*.md           rubric briefs
+  eval/custom/*.py           the agent's own custom evaluators
+evaluators/                  shared library, reused by any agent (platform-owned)
+  code/*.py                  action-match, link-match, transfer-match (the reply contract, section 4)
+  custom/*.py                reply-format
+```
+
+In `evals.yaml`, a `source` starting with `evaluators/` is the shared library; anything else is relative to the agent's
+folder. A custom `path` starting with `evaluators.` is the shared library; anything else is a module under the agent's
+folder (`eval.custom.llm_judges.LanguageAndToneMetric` = `<agent>/eval/custom/llm_judges.py`).
 
 ## 1. Dataset row (golden set)
 
-File: `datasets/<name>.jsonl`, one JSON object per line.
+File: `eval/<name>.jsonl` in the agent's folder, one JSON object per line.
 
 ```json
 {
@@ -51,34 +69,36 @@ Rules:
 
 ## 2. Eval config
 
-File: `eval-<agent>.yaml`, one per agent.
+File: `evals.yaml` in the agent's folder (`evals_file` in `agent.yaml`).
 
 ```yaml
-name: eval-poc
-project: models-demo
-agent:
-  name: eval-poc-agent
-  model: platform-models/gpt-5.4-mini
-  instructions: agent/instructions.md
-judge_model: platform-models/gpt-5.4-mini      # LLM judges, through the AI gateway
-rubric_generation_model: gpt-5.4-mini          # one-off rubric authoring: a deployment inside the project
-code_evaluator_deployment: gpt-5.4-mini        # runs the code evaluators; they call no model
+# Target eval schema (schema: 2): run by the evaluation section (scripts/eval_pipeline.py), see evaluators/README.md.
+# builtin, prompt, rubric and code evaluators run IN Foundry, in one run; custom evaluators run IN the pipeline on the
+# same answers. One gate over all of them.
+schema: 2
+judge_model: platform-models/gpt-5.4-mini      # LLM judges, through the AI gateway (project budget)
+rubric_generation_model: gpt-5.4-mini          # one-off rubric authoring: a model deployment inside the project
+code_evaluator_deployment: gpt-5.4-mini        # Foundry runs code evaluators through this deployment's evals API,
+                                               # which the gateway does not offer; they call no model
+timeout_minutes: 75
 
 datasets:
-  - {name: eval-poc-golden, version: "1", path: datasets/golden.jsonl}
+  - {name: eval-poc-golden, version: "1", path: eval/golden.jsonl}
 
 evaluators:
+  # in Foundry ----------------------------------------------------------------------------------------------------
   - {name: relevance,           type: builtin, ref: builtin.relevance}
   - {name: violence,            type: builtin, ref: builtin.violence}
-  - {name: answer-correctness,  type: prompt,  ref: poc-answer-correctness,  source: evaluators/prompt/answer-correctness.md,  threshold: 3}
-  - {name: answer-completeness, type: prompt,  ref: poc-answer-completeness, source: evaluators/prompt/answer-completeness.md, threshold: 3}
-  - {name: helpfulness,         type: prompt,  ref: poc-helpfulness,         source: evaluators/prompt/helpfulness.md,         threshold: 3}
-  - {name: tone-rubric,         type: rubric,  ref: poc-tone-rubric,         source: evaluators/rubric/tone-brief.md}
-  - {name: action-match,        type: code,    ref: poc-action-match,        source: evaluators/code/action_match.py,   threshold: 1.0}
-  - {name: link-match,          type: code,    ref: poc-link-match,          source: evaluators/code/link_match.py,     threshold: 1.0}
-  - {name: transfer-match,      type: code,    ref: poc-transfer-match,      source: evaluators/code/transfer_match.py, threshold: 1.0}
-  - {name: reply-format,        type: custom,  path: evaluators.custom.reply_format.ReplyFormatMetric,     kwargs: {threshold: 1.0}}
-  - {name: language-tone,       type: custom,  path: evaluators.custom.llm_judges.LanguageAndToneMetric, kwargs: {threshold: 3}}
+  - {name: answer-correctness,  type: prompt,  ref: eval-poc-agent-answer-correctness,  source: eval/prompt/answer-correctness.md,  threshold: 3}
+  - {name: answer-completeness, type: prompt,  ref: eval-poc-agent-answer-completeness, source: eval/prompt/answer-completeness.md, threshold: 3}
+  - {name: helpfulness,         type: prompt,  ref: eval-poc-agent-helpfulness,         source: eval/prompt/helpfulness.md,         threshold: 3}
+  - {name: tone-rubric,         type: rubric,  ref: eval-poc-agent-tone-rubric,         source: eval/rubric/tone-brief.md}
+  - {name: action-match,        type: code,    ref: platform-action-match,   source: evaluators/code/action_match.py,   threshold: 1.0}
+  - {name: link-match,          type: code,    ref: platform-link-match,     source: evaluators/code/link_match.py,     threshold: 1.0}
+  - {name: transfer-match,      type: code,    ref: platform-transfer-match, source: evaluators/code/transfer_match.py, threshold: 1.0}
+  # in the pipeline (deepeval shape: path + kwargs) ---------------------------------------------------------------
+  - {name: reply-format,        type: custom,  path: evaluators.custom.reply_format.ReplyFormatMetric, kwargs: {threshold: 1.0}}
+  - {name: language-tone,       type: custom,  path: eval.custom.llm_judges.LanguageAndToneMetric,    kwargs: {threshold: 3}}
 
 gate:
   min_pass_rate:                               # share of rows that must pass, per evaluator
@@ -98,7 +118,7 @@ Fields of an evaluator entry:
 |---|---|
 | `name` | the label in the results and in the gate rules |
 | `type` | where and how it runs (section 3) |
-| `ref` | the evaluator's name in the Foundry evaluator catalog (`builtin.*` for Microsoft's) |
+| `ref` | the evaluator's name in the project's Foundry evaluator catalog (`builtin.*` for Microsoft's); registered by the pipeline when its file changes |
 | `source` | the file in the repository it is registered from |
 | `threshold` | the pass mark for one row |
 | `path`, `kwargs` | `custom` only: the Python class to load and its arguments (the same shape as deepeval entries) |
@@ -108,12 +128,12 @@ Fields of an evaluator entry:
 | `type` | Runs in | File | Format | Scale |
 |---|---|---|---|---|
 | `builtin` | Foundry | none | Microsoft evaluator, for example `builtin.relevance`, `builtin.violence` | 1–5 (safety 0–7) |
-| `prompt` | Foundry, judge model through the gateway | `evaluators/prompt/<name>.md` | a judge prompt with `{{query}}`, `{{response}}`, `{{ground_truth}}`, ending with the JSON output `{"result": <1-5>, "reason": "..."}` | 1–5 |
-| `rubric` | Foundry, judge model through the gateway | `evaluators/rubric/<name>.md` | a plain-text brief; Foundry generates weighted criteria from it once. Tone and form only, never facts: the rubric does not see the ground truth | 0–1 |
+| `prompt` | Foundry, judge model through the gateway | `eval/prompt/<name>.md` | a judge prompt with `{{query}}`, `{{response}}`, `{{ground_truth}}`, ending with the JSON output `{"result": <1-5>, "reason": "..."}` | 1–5 |
+| `rubric` | Foundry, judge model through the gateway | `eval/rubric/<name>.md` | a plain-text brief; Foundry generates weighted criteria from it once. Tone and form only, never facts: the rubric does not see the ground truth | 0–1 |
 | `code` | Foundry's Python sandbox | `evaluators/code/<name>.py` | `def grade(sample: dict, item: dict) -> float`, returning 0–1. Reads the agent's answer from the last assistant entry of `sample["output"]` and the expected outcome from `item["expected"]` (a JSON string in Foundry). No network; numpy, pandas, scikit-learn, rapidfuzz, pydantic and similar only | 0–1 |
-| `custom` | the pipeline | `evaluators/custom/<module>.py` | a deepeval-style class: `__init__(threshold, **kwargs)`, `measure(case, llm=None)`, then `.score`, `.reason`, `.success`. `case` holds `id`, `query`, `ground_truth`, `expected`, `response` and the parsed `reply`; `llm` is a callable to the judge model through the gateway | any |
+| `custom` | the pipeline | `evaluators/custom/<module>.py` or `eval/custom/<module>.py` | a deepeval-style class: `__init__(threshold, **kwargs)`, `measure(case, llm=None)`, then `.score`, `.reason`, `.success`. `case` holds `id`, `query`, `ground_truth`, `expected`, `response` and the parsed `reply`; `llm` is a callable to the judge model through the gateway | any |
 
-Example prompt judge (`evaluators/prompt/answer-correctness.md`):
+Example prompt judge (`eval/prompt/answer-correctness.md`):
 
 ```text
 You check a bank assistant's answer against the approved answer.
@@ -137,7 +157,7 @@ def grade(sample: dict, item: dict) -> float:
     return 1.0 if got == expected else 0.0
 ```
 
-Example custom evaluator (`evaluators/custom/llm_judges.py`, simplified):
+Example custom evaluator (`eval/custom/llm_judges.py`, simplified):
 
 ```python
 class LanguageAndToneMetric:
@@ -163,21 +183,32 @@ class LanguageAndToneMetric:
 In the POC the agent returns this as its answer text. In production it should come from tool calls
 (`send_link(service_id)`, `transfer_agent(code)`, ...), with the code evaluators reading those.
 
-## 5. How a run works
+## 5. How it runs in the pipeline
+
+The evaluation section is one composite action, `.github/actions/evaluate` (`scripts/eval_pipeline.py`, in its own Python
+environment from `scripts/requirements-eval.txt`), used by two pipelines:
+
+| Pipeline | Mode | When | Evaluates | Effect |
+|---|---|---|---|---|
+| `agent-deploy` (`_agents.yml`, step after deploy) | `gate` | an agent's definition changed | the new version deploy just created | `register` switches the gateway only to versions that passed; otherwise the previous version stays live |
+| `agent-eval` | `report` | nightly; a change to `evaluators/`, `eval/` or `evals.yaml`; by hand | the version the gateway serves | none; a failing evaluator fails the run |
+
+Per agent version:
 
 ```text
-1. register evaluators   repo files → Foundry evaluator catalog (prompt, code, rubric), only when they change
-2. agent                 a new agent version only when its definition changes
-3. Foundry run           ONE run: the agent answers each row ONCE; every builtin / prompt / rubric / code evaluator
-                         scores that same answer (one result row per question, all scores in it)
-4. custom                the pipeline runs the custom evaluators on exactly those answers (no new agent calls)
-5. gate                  per evaluator: pass rate >= min_pass_rate, and no drop > max_regression vs the previous run
-6. report                GitHub summary (evaluator table + per-row table), per-row results JSONL artifact,
-                         custom scores stored in Foundry as their own run, link to the Foundry report
+1. register evaluators   prompt / code: a new version in the project's evaluator catalog when the file changed
+                         rubric: generated once from the brief (delete it in Foundry to regenerate)
+2. Foundry run           ONE run: the agent answers each row ONCE; every builtin / prompt / rubric / code evaluator
+                         scores that same answer (rows sent flat, section 1)
+3. custom                the pipeline runs the custom evaluators on exactly those answers (no new agent calls)
+4. gate                  per evaluator: pass rate >= gate.min_pass_rate, and no drop > gate.max_regression against
+                         the previous completed run of the same evaluation
+5. report                GitHub summary (evaluator table, failing rows), per-row results artifact
+                         (eval-results-<project>-<env>-<mode>), custom scores stored in Foundry as their own run
 ```
 
-Triggers: release of a new agent version (gate), a change to the dataset or evaluators (report), a schedule
-(regression), and an evaluation rule for live answers (reference-free evaluators only, on a sample).
+Both pipelines share a concurrency group per project and environment, so an evaluation never runs while that project is
+being released. The live evaluation rule (sampled scoring of production answers) is set up outside the pipeline for now.
 
 ## 6. Mapping from the client's current schema
 
@@ -200,7 +231,7 @@ Triggers: release of a new agent version (gate), a change to the dataset or eval
 | YAML `dataset.name`, `dataset.path` | `datasets[].name`, `.path`, plus `.version` (round 17 → `version: "17"`) |
 | `threshold: 3` (1–5 judges) | `threshold: 3` on `prompt` evaluators, `min_pass_rate` in the gate |
 
-## 7. Findings from the POC (dev, 2026-11-30 to 2026-12-01)
+## 7. Findings (dev, 2026-11-30 to 2026-12-01)
 
 - Rows sent to Foundry must be flat (section 1).
 - Code evaluators run through the evals API of their `deployment_name`, which the AI gateway does not offer: they use a

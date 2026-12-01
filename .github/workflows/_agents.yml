@@ -1,5 +1,6 @@
 # Unit: release the agents of ONE project in ONE environment (called by the agent-deploy pipeline).
-# Validate, then (not plan_only) new Foundry versions for changed agents, the evaluation gate, the project API on the
+# Validate, then (not plan_only) new Foundry versions for changed agents, the evaluation gate (agents with evals.yaml
+# schema 2: the evaluation section, .github/actions/evaluate), the project API on the
 # gateway pinned to the evaluated versions, the Developer Portal, and the smoke tests through the gateway.
 # plan_only: validation only, no Azure access.
 name: _agents
@@ -53,6 +54,13 @@ jobs:
       - name: Foundry evaluation gate (new agent versions)
         if: ${{ !inputs.plan_only }}
         run: python scripts/agent_pipeline.py evaluate ${{ inputs.project }}
+      - name: Evaluation section, target eval schema (new agent versions with evals.yaml schema 2)
+        if: ${{ !inputs.plan_only }}
+        uses: ./.github/actions/evaluate
+        with:
+          mode: gate
+          project: ${{ inputs.project }}
+          environment: ${{ inputs.environment }}
       - name: Register the project API on the gateway and publish developer docs
         if: ${{ !inputs.plan_only }}
         run: python scripts/agent_pipeline.py register ${{ inputs.project }}
