@@ -335,39 +335,50 @@ def evaluate_agent(project, oai, a, version, mode):
         sys.exit(f"{a['name']}: dataset ids must be unique")
     gate_eval = find_or_create_eval(oai, a, f"{a['name']} golden-set gate", criteria(ev_cfg), ITEM_SCHEMA, True)
     ds = ev_cfg["datasets"][0]
-    run = oai.evals.runs.create(
-        eval_id=gate_eval.id, name=f"{a['name']} v{version} ({mode})",
-        metadata={"agent_version": str(version), "mode": mode, "dataset": f"{ds['name']}:{ds.get('version', '')}",
-                  "git_commit": os.environ.get("GITHUB_SHA", "local")[:40], "pipeline": "agent-deployment"},
-        data_source={"type": "azure_ai_target_completions",
-                     "source": {"type": "file_content", "content": [{"item": to_foundry(r)} for r in rows]},
-                     "input_messages": {"type": "template", "template": [
-                         {"type": "message", "role": "user", "content": {"type": "input_text", "text": "{{item.query}}"}}]},
-                     "target": {"type": "azure_ai_agent", "name": a["name"], "version": str(version)}})
-    print(f"{a['name']} v{version}: Foundry run {run.id} ({len(rows)} rows)")
-    run = wait(oai, gate_eval.id, run.id, limit=int(ev_cfg.get("timeout_minutes", 75)) * 60)
-    if run.status != "completed":
-        summary(f"**{a['name']} v{version}**: Foundry run ended {run.status}")
-        return {"version": str(version), "passed": False, "scores": {}, "report": getattr(run, "report_url", None)}
+    tried = []
+    for attempt in (1, 2):
+        run = oai.evals.runs.create(
+            eval_id=gate_eval.id, name=f"{a['name']} v{version} ({mode})" + (" retry" if attempt > 1 else ""),
+            metadata={"agent_version": str(version), "mode": mode, "dataset": f"{ds['name']}:{ds.get('version', '')}",
+                      "git_commit": os.environ.get("GITHUB_SHA", "local")[:40], "pipeline": "agent-deployment"},
+            data_source={"type": "azure_ai_target_completions",
+                         "source": {"type": "file_content", "content": [{"item": to_foundry(r)} for r in rows]},
+                         "input_messages": {"type": "template", "template": [
+                             {"type": "message", "role": "user", "content": {"type": "input_text", "text": "{{item.query}}"}}]},
+                         "target": {"type": "azure_ai_agent", "name": a["name"], "version": str(version)}})
+        tried.append(run.id)
+        print(f"{a['name']} v{version}: Foundry run {run.id} ({len(rows)} rows)")
+        run = wait(oai, gate_eval.id, run.id, limit=int(ev_cfg.get("timeout_minutes", 75)) * 60)
+        if run.status != "completed":
+            summary(f"**{a['name']} v{version}**: Foundry run ended {run.status}")
+            return {"version": str(version), "passed": False, "scores": {}, "report": getattr(run, "report_url", None)}
 
-    by_id, results, cases = {r["id"]: r for r in rows}, {}, []
-    for it in [i.model_dump() for i in oai.evals.runs.output_items.list(eval_id=gate_eval.id, run_id=run.id, limit=100)]:
-        di = it.get("datasource_item") or {}
-        item = di.get("item") or di
-        text = answer_text(it)
-        case = dict(by_id.get(item.get("id"), item), response=text, reply=parse_reply(text))
-        cases.append(case)
-        for res in it.get("results") or []:
-            results.setdefault(res["name"], {})[case["id"]] = {
-                "score": res.get("score"), "passed": bool(res.get("passed")),
-                "reason": res.get("reason") or str((res.get("sample") or {}).get("error") or "")}
+        by_id, results, cases = {r["id"]: r for r in rows}, {}, []
+        for it in [i.model_dump() for i in oai.evals.runs.output_items.list(eval_id=gate_eval.id, run_id=run.id, limit=100)]:
+            di = it.get("datasource_item") or {}
+            item = di.get("item") or di
+            text = answer_text(it)
+            case = dict(by_id.get(item.get("id"), item), response=text, reply=parse_reply(text))
+            cases.append(case)
+            for res in it.get("results") or []:
+                err = (res.get("sample") or {}).get("error") if isinstance(res.get("sample"), dict) else None
+                # A grader that could not score the row (Foundry-side error) is an error, not a judgement.
+                error = bool(err) and res.get("score") is None
+                results.setdefault(res["name"], {})[case["id"]] = {
+                    "score": res.get("score"), "passed": bool(res.get("passed")) and not error, "error": error,
+                    "reason": res.get("reason") or (f"grader error: {(err or {}).get('code', '')}" if error else "")}
+        # Foundry's grader sometimes fails for a whole evaluator (ProviderGradingError on every row): retry once.
+        broken = [n for n, rs in results.items() if rs and all(v.get("error") for v in rs.values())]
+        if not broken or attempt == 2:
+            break
+        summary(f"- Foundry could not grade {', '.join(broken)} on any row (grader error); retrying the run once")
     custom = run_custom(oai, a, cases)
     results.update(custom)
 
     # baseline: the previous completed run of this evaluation, and of the custom evaluators' evaluation
     base, base_version = {}, None
     for r in oai.evals.runs.list(eval_id=gate_eval.id, order="desc", limit=20).data:
-        if r.id != run.id and r.status == "completed":
+        if r.id not in tried and r.status == "completed":
             base, base_version = rates_of(r), (r.metadata or {}).get("agent_version")
             break
     custom_eval, custom_report = (None, None)
@@ -395,8 +406,10 @@ def evaluate_agent(project, oai, a, version, mode):
         drop = (base[n] - rates[n]) if n in base else 0.0
         passed = rates[n] >= target and drop <= float(gate.get("max_regression", 1.0))
         ok &= passed
-        b = f"{base[n]:.0%} (v{base_version})" if n in base else "–"
-        lines.append(f"| {n} | {e['type']} | {where} | {rates[n]:.0%} | {target:.0%} | {b} | {'pass' if passed else '**FAIL**'} |")
+        b = (f"{base[n]:.0%}" + (f" (v{base_version})" if base_version and e["type"] != "custom" else "")) if n in base else "–"
+        errors = sum(1 for v in results[n].values() if v.get("error"))
+        verdict = ("pass" if passed else "**FAIL**") + (f" ({errors} grader errors)" if errors else "")
+        lines.append(f"| {n} | {e['type']} | {where} | {rates[n]:.0%} | {target:.0%} | {b} | {verdict} |")
 
     summary(f"\n#### {a['name']} v{version} ({mode}): **{'PASSED' if ok else 'FAILED'}**, {len(cases)} rows"
             + (f" · [Foundry report]({run.report_url})" if getattr(run, "report_url", None) else "")
@@ -407,7 +420,8 @@ def evaluate_agent(project, oai, a, version, mode):
     if failing:
         summary("\n| Row | Expected action | Agent action | Failed evaluators |\n|---|---|---|---|")
         for c in failing:
-            failed = [n for n, rs in results.items() if not rs.get(c["id"], {}).get("passed")]
+            failed = [n + (" (error)" if rs.get(c["id"], {}).get("error") else "") for n, rs in results.items()
+                      if not rs.get(c["id"], {}).get("passed")]
             summary(f"| {c['id']} | {(c.get('expected') or {}).get('action', '–')} | {c['reply'].get('action', '–')} | "
                     f"{', '.join(failed)} |")
     out_dir = os.path.join(STATE, "eval-results")
