@@ -18,7 +18,8 @@ evaluators:
   - {name: answer-correctness,  type: prompt,  ref: eval-poc-agent-answer-correctness,  source: eval/prompt/answer-correctness.md,  threshold: 3}
   - {name: answer-completeness, type: prompt,  ref: eval-poc-agent-answer-completeness, source: eval/prompt/answer-completeness.md, threshold: 3}
   - {name: helpfulness,         type: prompt,  ref: eval-poc-agent-helpfulness,         source: eval/prompt/helpfulness.md,         threshold: 3}
-  - {name: tone-rubric,         type: rubric,  ref: eval-poc-agent-tone-rubric,         source: eval/rubric/tone-brief.md}
+  - {name: tone-rubric,         type: rubric,  ref: eval-poc-agent-tone-rubric,         source: eval/rubric/tone-brief.md,
+     exclude_criteria: [general_quality]}     # tone and form only: facts are judged against the ground truth above
   - {name: action-match,        type: code,    ref: platform-action-match,   source: evaluators/code/action_match.py,   threshold: 1.0}
   - {name: link-match,          type: code,    ref: platform-link-match,     source: evaluators/code/link_match.py,     threshold: 1.0}
   - {name: transfer-match,      type: code,    ref: platform-transfer-match, source: evaluators/code/transfer_match.py, threshold: 1.0}

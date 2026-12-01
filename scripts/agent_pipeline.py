@@ -609,6 +609,8 @@ def validate_evals_v2(scope, folder, ev):
             errors.append(f"{scope}: evaluator {name}: ref is required (builtin.<name> for builtin evaluators only)")
         if kind != "builtin" and not os.path.isfile(path(e.get("source") or "")):
             errors.append(f"{scope}: evaluator {name}: source {e.get('source')!r} not found")
+        if e.get("exclude_criteria") is not None and (kind != "rubric" or not isinstance(e["exclude_criteria"], list)):
+            errors.append(f"{scope}: evaluator {name}: exclude_criteria is a list, for rubric evaluators only")
         if kind == "rubric" and not ev.get("rubric_generation_model"):
             errors.append(f"{scope}: evaluator {name}: rubric_generation_model is required for rubric evaluators")
         if kind == "prompt" and e.get("source") and os.path.isfile(path(e["source"])):

@@ -125,14 +125,27 @@ def register_evaluators(project, a):
                 continue
             definition = code_definition(text)
         else:   # rubric: generated once from the brief (authoring); delete the evaluator in Foundry to regenerate
-            if latest:
+            if not latest:
+                summary(f"- evaluator `{ref}`: generating the rubric from `{ev['source']}`")
+                project.evaluators.begin_create_generation_job(
+                    job={"evaluator_name": ref, "model": ev_cfg["rubric_generation_model"], "display_name": ev["name"],
+                         "sources": [{"type": "prompt", "prompt": read(a["base"], ev["source"]),
+                                      "description": f"What the platform expects from {a['name']}"}]},
+                    headers=PREVIEW).result()
+                latest = latest_evaluator(project, ref)
+            # exclude_criteria: generated criteria the brief rules out (Foundry always adds general_quality, which
+            # re-judges content the rubric cannot check against the ground truth). Removed in a new version.
+            drop = set(ev.get("exclude_criteria") or [])
+            current = (latest.as_dict().get("definition") or {}) if latest else {}
+            dims = current.get("dimensions") or []
+            if not drop & {d.get("id") for d in dims}:
                 continue
-            summary(f"- evaluator `{ref}`: generating the rubric from `{ev['source']}`")
-            project.evaluators.begin_create_generation_job(
-                job={"evaluator_name": ref, "model": ev_cfg["rubric_generation_model"], "display_name": ev["name"],
-                     "sources": [{"type": "prompt", "prompt": read(a["base"], ev["source"]),
-                                  "description": f"What the platform expects from {a['name']}"}]},
-                headers=PREVIEW).result()
+            definition = dict(current, dimensions=[d for d in dims if d.get("id") not in drop])
+            v = project.evaluators.create_version(name=ref, headers=PREVIEW, evaluator_version={
+                "name": ref, "display_name": ev["name"], "categories": [EvaluatorCategory.QUALITY],
+                "description": f"{ev['name']} (from {ev['source']}, without {', '.join(sorted(drop))})",
+                "definition": definition})
+            summary(f"- evaluator `{ref}`: version {v.version} without {', '.join(sorted(drop & {d.get('id') for d in dims}))}")
             continue
         v = project.evaluators.create_version(name=ref, headers=PREVIEW, evaluator_version={
             "name": ref, "display_name": ev["name"], "categories": [EvaluatorCategory.QUALITY],

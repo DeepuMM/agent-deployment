@@ -92,7 +92,8 @@ evaluators:
   - {name: answer-correctness,  type: prompt,  ref: eval-poc-agent-answer-correctness,  source: eval/prompt/answer-correctness.md,  threshold: 3}
   - {name: answer-completeness, type: prompt,  ref: eval-poc-agent-answer-completeness, source: eval/prompt/answer-completeness.md, threshold: 3}
   - {name: helpfulness,         type: prompt,  ref: eval-poc-agent-helpfulness,         source: eval/prompt/helpfulness.md,         threshold: 3}
-  - {name: tone-rubric,         type: rubric,  ref: eval-poc-agent-tone-rubric,         source: eval/rubric/tone-brief.md}
+  - {name: tone-rubric,         type: rubric,  ref: eval-poc-agent-tone-rubric,         source: eval/rubric/tone-brief.md,
+     exclude_criteria: [general_quality]}     # tone and form only: facts are judged against the ground truth above
   - {name: action-match,        type: code,    ref: platform-action-match,   source: evaluators/code/action_match.py,   threshold: 1.0}
   - {name: link-match,          type: code,    ref: platform-link-match,     source: evaluators/code/link_match.py,     threshold: 1.0}
   - {name: transfer-match,      type: code,    ref: platform-transfer-match, source: evaluators/code/transfer_match.py, threshold: 1.0}
@@ -122,6 +123,7 @@ Fields of an evaluator entry:
 | `source` | the file in the repository it is registered from |
 | `threshold` | the pass mark for one row |
 | `path`, `kwargs` | `custom` only: the Python class to load and its arguments (the same shape as deepeval entries) |
+| `exclude_criteria` | `rubric` only: generated criteria to remove (a new rubric version without them). Foundry always adds `general_quality`, which judges content again; exclude it for a tone-only rubric |
 
 ## 3. Evaluator types
 
@@ -239,6 +241,8 @@ being released. The live evaluation rule (sampled scoring of production answers)
 - For agent runs the answer is in the last assistant entry of `sample.output`; `output_text` is empty.
 - A rubric without the ground truth must judge tone and form only; a brief that mentions facts makes it penalise correct
   facts it cannot check.
+- Rubric generation always adds a `general_quality` criterion ("other important quality factors", always applicable)
+  that marks down content even with a tone-only brief: `exclude_criteria: [general_quality]`.
 - Rubric generation needs a model deployment inside the project; a written brief works, the agent as a source tripped
   the jailbreak filter.
 - 10 rows × 9 Foundry evaluators took about 35 minutes; every judge call uses the project's gateway token budget, so
