@@ -1,9 +1,10 @@
 # Target eval schema
 
 The evaluation section of the agent pipeline, for agents whose `evals.yaml` has `schema: 2`: a golden dataset, one
-config per agent, five evaluator types and one gate (branch `poc/eval-target-schema`; example agent
-`projects/models-demo/agents/eval-poc-agent`). Agents without `schema: 2` keep the existing gate (`evals.yaml` with
-`evaluators`, `min_pass_rate` and an inline `dataset`).
+config per agent, five evaluator types, one gate and an optional live evaluation of production answers (branch
+`poc/eval-target-schema`). Every agent in the repository uses it; `projects/models-demo/agents/eval-poc-agent` shows all
+five evaluator types. Agents without `schema: 2` keep the existing gate (`evals.yaml` with `evaluators`,
+`min_pass_rate` and an inline `dataset`).
 
 ```text
 projects/<project>/agents/<agent>/
@@ -13,6 +14,7 @@ projects/<project>/agents/<agent>/
   eval/rubric/*.md           rubric briefs
   eval/custom/*.py           the agent's own custom evaluators
 evaluators/                  shared library, reused by any agent (platform-owned)
+  prompt/*.md                answer-correctness (the answer against the row's ground truth)
   code/*.py                  action-match, link-match, transfer-match (the reply contract, section 4), tools-match
   custom/*.py                reply-format; token-budget, latency-budget, gateway-path (the call and its telemetry)
 ```
@@ -292,7 +294,16 @@ gate:
   max_regression: 0.1                          # no evaluator may drop more than this against the previous run
 
 publish_custom_to_foundry: true                # store the pipeline's custom scores in Foundry as their own run
+
+live:                                          # optional: score a sample of production answers (section 5)
+  sampling_rate: 15                            # % of the agent's completed responses
+  max_hourly_runs: 20                          # cap on scored responses per hour
+  evaluators: [relevance, violence, on-topic-cited]
 ```
+
+`live` lists evaluators by name from `evaluators`. Production answers have no golden row, so only judges of the answer
+alone qualify: `builtin`, `rubric`, and `prompt` evaluators whose prompt has no `{{ground_truth}}`. Code evaluators
+(they need `expected`) and custom ones (they run in the pipeline) can't be listed; `validate` checks all of this.
 
 Fields of an evaluator entry:
 
@@ -375,6 +386,7 @@ environment from `scripts/requirements-eval.txt`), used by two pipelines:
 |---|---|---|---|---|
 | `agent-deploy` (`_agents.yml`, step after deploy) | `gate` | an agent's definition changed | the new version deploy just created | `register` switches the gateway only to versions that passed; otherwise the previous version stays live |
 | `agent-eval` | `report` | nightly; a change to `evaluators/`, `eval/` or `evals.yaml`; by hand | the version the gateway serves | none; a failing evaluator fails the run |
+| `agent-deploy` (`_agents.yml`, step after `register`) | `live` | every release of the project | production answers of the agent, any version | sets the Foundry rule `<agent>-live` from `live`; an agent without `live` has its rule switched off |
 
 Per agent version:
 
@@ -391,7 +403,14 @@ Per agent version:
 ```
 
 Both pipelines share a concurrency group per project and environment, so an evaluation never runs while that project is
-being released. The live evaluation rule (sampled scoring of production answers) is set up outside the pipeline for now.
+being released.
+
+Live evaluation: the rule `<agent>-live` fires on every completed response of the agent, whichever version answered, and
+Foundry scores `sampling_rate` % of them (at most `max_hourly_runs` an hour) with the `live` evaluators, through the
+judge model. Results are runs of the evaluation "`<agent>` live evaluation" in Foundry (Evaluations); a change to the
+`live` evaluators starts a new evaluation, so earlier runs stay comparable. Scoring uses the project's model budget:
+keep `sampling_rate` low for busy agents. Live scores alert nobody yet; they are for trends and for finding rows to
+add to the golden set.
 
 ## 6. Mapping from the client's current schema
 

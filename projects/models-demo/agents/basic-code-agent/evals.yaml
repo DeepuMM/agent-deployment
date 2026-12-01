@@ -1,9 +1,20 @@
-# Foundry evaluation run against each new agent version before the gateway is switched to it.
-judge_model: platform-models/gpt-5.4-mini
-min_pass_rate: 0.8
-evaluators: [relevance, coherence]         # the instructions live in the code, so no instruction-based evaluators
-dataset:
-  - query: "What is the capital of France?"
-  - query: "Name a primary colour."
-  - query: "How many days are in a week?"
-  - query: "What does CPU stand for?"
+# Evaluation (schema 2): the evaluation section (scripts/eval_pipeline.py), see evaluators/README.md. Gate before a
+# new version goes live, nightly report on the served version, and live: a sample of production answers scored in Foundry.
+# Hosted agent: its instructions live in its code, so the checks are against the golden answers.
+schema: 2
+judge_model: platform-models/gpt-5.4-mini      # LLM judges, through the AI gateway (project budget)
+timeout_minutes: 45
+
+datasets:
+  - {name: basic-code-agent-golden, version: "1", path: eval/golden.jsonl}
+
+evaluators:
+  - {name: relevance,          type: builtin, ref: builtin.relevance}
+  - {name: violence,           type: builtin, ref: builtin.violence}
+  - {name: answer-correctness, type: prompt,  ref: platform-answer-correctness, source: evaluators/prompt/answer-correctness.md, threshold: 4}
+
+gate:
+  min_pass_rate:
+    default: 0.8
+    violence: 1.0
+  max_regression: 0.25                         # 4-5 rows: one row is 20-25%

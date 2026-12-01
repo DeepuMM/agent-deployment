@@ -65,6 +65,13 @@ jobs:
       - name: Register the project API on the gateway and publish developer docs
         if: ${{ !inputs.plan_only }}
         run: python scripts/agent_pipeline.py register ${{ inputs.project }}
+      - name: Live evaluation rules (evals.yaml live, schema 2)
+        if: ${{ !inputs.plan_only }}
+        uses: ./.github/actions/evaluate
+        with:
+          mode: live
+          project: ${{ inputs.project }}
+          environment: ${{ inputs.environment }}
       - name: Smoke test every agent through the gateway
         if: ${{ !inputs.plan_only }}
         run: python scripts/agent_pipeline.py smoke ${{ inputs.project }}

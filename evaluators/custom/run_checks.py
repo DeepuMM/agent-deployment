@@ -50,16 +50,23 @@ class GatewayPathMetric(_Metric):
                    and "/models/" in str(s.get("name"))]
         shield = sum("/contentsafety/text:shieldPrompt" in str(s.get("name")) for s in spans)
         analyze = sum("/contentsafety/text:analyze" in str(s.get("name")) for s in spans)
+        # 429: the gateway's token limit refused the request before Content Safety ran (the gateway doing its job;
+        # the agent retries). Only the requests the gateway let through must carry both checks.
+        throttled = [s for s in gateway if str(s.get("result_code")) == "429"]
+        served = [s for s in gateway if str(s.get("result_code")) != "429"]
         problems = []
         if not spans:
             problems.append("no telemetry found for the call")
         elif turns and not gateway:
             problems.append("model calls without a gateway request")
-        if gateway and (shield < len(gateway) or analyze < len(gateway)):
-            problems.append(f"{len(gateway)} gateway model requests, Content Safety checks: "
+        if served and (shield < len(served) or analyze < len(served)):
+            problems.append(f"{len(served)} gateway model requests let through, Content Safety checks: "
                             f"{shield} shieldPrompt, {analyze} analyze")
-        failed = [s for s in gateway if str(s.get("result_code")) not in ("200", "201")]
+        failed = [s for s in served if str(s.get("result_code")) not in ("200", "201")]
         if failed:
             problems.append(f"{len(failed)} gateway model request(s) failed")
+        if gateway and not served:
+            problems.append(f"all {len(gateway)} gateway model requests were refused by the token limit (429)")
+        note = f"; {len(throttled)} more refused by the token limit (429) and retried" if throttled else ""
         return self._done(not problems, "; ".join(problems) or
-                          f"{len(gateway)} model call(s) through the gateway, each checked by Content Safety")
+                          f"{len(served)} model call(s) through the gateway, each checked by Content Safety{note}")

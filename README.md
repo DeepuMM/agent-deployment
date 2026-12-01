@@ -186,14 +186,14 @@ gateway repository's files, and stops with a clear message if the gateway isn't 
 | `projects/<project>/agents/<agent>/env/<environment>.env` | hosted agents: settings for one environment (environment variables, no secrets); `*.env.sample` files are ignored samples |
 | `projects/<project>/agents/<agent>/docs.md` | operation documentation in the Developer Portal |
 | `projects/<project>/agents/<agent>/evals.yaml` | evaluation gate: judge model, minimum pass rate, evaluators, dataset |
-| `evals.yaml` with `schema: 2`, `eval/`, `evaluators/` | target eval schema: golden datasets, five evaluator types (builtin, prompt, rubric, code in Foundry; custom in the pipeline), one gate. See `evaluators/README.md` |
+| `evals.yaml` with `schema: 2`, `eval/`, `evaluators/` | target eval schema (every agent here uses it): golden datasets, five evaluator types (builtin, prompt, rubric, code in Foundry; custom in the pipeline), one gate, optional `live` evaluation of production answers. See `evaluators/README.md` |
 | `projects/<project>/agents/<agent>/tests.yaml` | smoke tests (`input`, `must_contain_any`) |
 | `projects/<project>/tools/<tool>/tool.yaml` | a tool the project owns (MCP server): backend, exposed tools and their impact, rate, `shared_with`; see [Tools](#tools-project-owned-mcp-servers) |
 | `projects/<project>/tools/<tool>/docs.md`, `tests.yaml` | the tool's page for agent builders; the owner's tests (`expect: called` and misuse tests `expect: refused`) |
 | `onboarding/terraform` | use-case onboarding stack (state `ai-gateway-model-access-<project>-<env>.tfstate`) |
 | `templates/` | the agent operation and project API policies: each agent's and project's own values, plus the shared fragments by name |
 | `scripts/agent_pipeline.py` | `validate`, `deploy`, `evaluate`, `register`, `smoke` |
-| `scripts/eval_pipeline.py`, `.github/actions/evaluate` | the evaluation section for `schema: 2` agents: `gate` in agent-deploy, `report` in agent-eval |
+| `scripts/eval_pipeline.py`, `.github/actions/evaluate` | the evaluation section for `schema: 2` agents: `gate` and `live` in agent-deploy, `report` in agent-eval |
 | `demo/agent-access-app/` | local web app demo: call agents with your gateway or Foundry token and compare ([README](demo/agent-access-app/README.md)) |
 | `postman/` | demo collection: calling agents with each access list, the refusals, an agent calling an agent ([postman/README.md](postman/README.md)) |
 | `scripts/model_smoke.py` | onboarding smoke test (`access`) |
@@ -841,14 +841,23 @@ evals_file: evals.yaml
 ```
 
 ```yaml
-# evals.yaml: every evaluator must reach min_pass_rate, or the gateway keeps the previous version
+# evals.yaml (schema 2, evaluators/README.md): each evaluator must reach its min_pass_rate on the golden set, or the
+# gateway keeps the previous version. Golden rows in eval/golden.jsonl: {"id", "query", "ground_truth", ...}
+schema: 2
 judge_model: <project>-models/gpt-5.4-mini
-min_pass_rate: 0.8
-evaluators: [relevance, coherence, intent_resolution]
-dataset:                                 # at least 3 representative questions
-  - query: TODO
-  - query: TODO
-  - query: TODO
+datasets:
+  - {name: <agent>-golden, version: "1", path: eval/golden.jsonl}   # at least 3 rows
+evaluators:
+  - {name: relevance,          type: builtin, ref: builtin.relevance}
+  - {name: violence,           type: builtin, ref: builtin.violence}
+  - {name: answer-correctness, type: prompt,  ref: platform-answer-correctness, source: evaluators/prompt/answer-correctness.md, threshold: 4}
+gate:
+  min_pass_rate: {default: 0.8, violence: 1.0}
+  max_regression: 0.2
+live:                                    # optional: score a sample of production answers
+  sampling_rate: 10
+  max_hourly_runs: 20
+  evaluators: [relevance, violence]
 ```
 
 For a **hosted** (container) agent, start from `projects/models-demo/agents/basic-code-agent/` (`kind: hosted`,

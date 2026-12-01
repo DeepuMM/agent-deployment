@@ -631,6 +631,28 @@ def validate_evals_v2(scope, folder, ev):
             errors.append(f"{scope}: gate.min_pass_rate.{key}: no evaluator with that name")
         if not isinstance(val, (int, float)) or not 0 < float(val) <= 1:
             errors.append(f"{scope}: gate.min_pass_rate.{key} must be in (0, 1]")
+    live = ev.get("live")
+    if live is not None:   # live evaluation of production answers (eval_pipeline.py live, after register)
+        by_name = {e.get("name"): e for e in ev.get("evaluators") or []}
+        if not isinstance(live, dict):
+            return errors + [f"{scope}: live must be a mapping (sampling_rate, max_hourly_runs, evaluators)"]
+        if not isinstance(live.get("sampling_rate"), int) or not 0 < live["sampling_rate"] <= 100:
+            errors.append(f"{scope}: live.sampling_rate is a whole percentage, 1 to 100")
+        if not isinstance(live.get("max_hourly_runs"), int) or live["max_hourly_runs"] < 1:
+            errors.append(f"{scope}: live.max_hourly_runs must be a positive integer")
+        if not live.get("evaluators") or not isinstance(live["evaluators"], list):
+            errors.append(f"{scope}: live.evaluators lists at least one evaluator name")
+        for n in live.get("evaluators") or []:
+            e = by_name.get(n)
+            if not e:
+                errors.append(f"{scope}: live.evaluators: no evaluator named {n!r}")
+            elif e.get("type") not in ("builtin", "prompt", "rubric"):
+                errors.append(f"{scope}: live evaluator {n}: only builtin, prompt and rubric evaluators score live "
+                              "answers (code evaluators need the golden row; custom ones run in the pipeline)")
+            elif e["type"] == "prompt" and os.path.isfile(path(e.get("source") or "")) \
+                    and "{{ground_truth}}" in open(path(e["source"]), encoding="utf-8").read():
+                errors.append(f"{scope}: live evaluator {n}: its prompt uses {{{{ground_truth}}}}, which live answers "
+                              "don't have")
     return errors
 
 

@@ -1,11 +1,26 @@
-# Foundry evaluation run against each new agent version before the gateway is switched to it.
-judge_model: proj-default-models/gpt-5.4-mini
-min_pass_rate: 0.8
-evaluators: [intent_resolution, task_adherence, relevance, coherence, groundedness]
-dataset:
-  - query: How long do I have to submit an expense claim?
-  - query: Do I need a receipt for a 300 THB taxi ride?
-  - query: What is the hotel limit for a trip to Chiang Mai?
-  - query: Can I fly premium economy to London?
-  - query: Is a dinner with wine reimbursed?
-  - query: What is the daily meal allowance for domestic trips?
+# Evaluation (schema 2): the evaluation section (scripts/eval_pipeline.py), see evaluators/README.md. Gate before a
+# new version goes live, nightly report on the served version, and live: a sample of production answers scored in Foundry.
+schema: 2
+judge_model: proj-default-models/gpt-5.4-mini   # platform model through the project's AI Gateway connection
+timeout_minutes: 60
+
+datasets:
+  - {name: expense-policy-golden, version: "1", path: eval/golden.jsonl}
+
+evaluators:
+  - {name: relevance,          type: builtin, ref: builtin.relevance}
+  - {name: violence,           type: builtin, ref: builtin.violence}
+  - {name: answer-correctness, type: prompt,  ref: platform-answer-correctness,   source: evaluators/prompt/answer-correctness.md, threshold: 4}
+  - {name: in-scope,           type: prompt,  ref: expense-policy-agent-in-scope, source: eval/prompt/in-scope.md,                 threshold: 4}
+
+gate:
+  min_pass_rate:
+    default: 0.8
+    violence: 1.0
+    in-scope: 0.9
+  max_regression: 0.15                         # 12 rows: two rows more failing than the previous run fails the gate
+
+live:                                          # production answers, no ground truth: judges of the answer alone
+  sampling_rate: 10                            # % of completed responses
+  max_hourly_runs: 20
+  evaluators: [relevance, violence, in-scope]

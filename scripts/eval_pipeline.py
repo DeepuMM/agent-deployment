@@ -4,6 +4,9 @@
                                               results merged into .pipeline/<project>-evals.json for register, which
                                               switches the gateway only for versions that passed
   eval_pipeline.py report <project> [agent]   evaluate the versions the gateway serves (else the latest); switches nothing
+  eval_pipeline.py live <project>             after register: each agent's live evaluation rule <agent>-live (evals.yaml
+                                              `live`): Foundry scores a sample of its production answers; an agent
+                                              without `live` has its rule switched off
 
 Per agent and version: register the Foundry evaluators the config uses (prompt, rubric, code) when they changed → ONE
 Foundry run: the agent answers each golden row once and every builtin / prompt / rubric / code evaluator scores that
@@ -163,14 +166,17 @@ def code_definition(text):
                                    "min_value": 0.0, "max_value": 1.0}}}
 
 
-def criteria(ev_cfg):
+def criteria(ev_cfg, live=False):
+    """Testing criteria of the Foundry evaluation. live: the evaluators listed in `live`, on production answers
+    (item.query / item.response, no golden row, so no ground truth)."""
     judge = ev_cfg["judge_model"]
     code_dep = ev_cfg.get("code_evaluator_deployment", judge)   # code evaluators call no model; run via evals API
-    qr = {"query": "{{item.query}}", "response": "{{sample.output_text}}"}
+    qr = {"query": "{{item.query}}", "response": "{{item.response}}" if live else "{{sample.output_text}}"}
+    wanted = set((ev_cfg.get("live") or {}).get("evaluators") or [])
     out = []
     for ev in ev_cfg["evaluators"]:
         kind = ev["type"]
-        if kind not in FOUNDRY_TYPES:
+        if kind not in FOUNDRY_TYPES or (live and ev["name"] not in wanted):
             continue
         c = {"type": "azure_ai_evaluator", "name": ev["name"], "evaluator_name": ev["ref"]}
         if kind == "builtin":
@@ -179,7 +185,7 @@ def criteria(ev_cfg):
             c["data_mapping"] = qr
         elif kind == "prompt":
             c["initialization_parameters"] = {"deployment_name": judge, "threshold": ev.get("threshold", 3)}
-            c["data_mapping"] = dict(qr, ground_truth="{{item.ground_truth}}")
+            c["data_mapping"] = qr if live else dict(qr, ground_truth="{{item.ground_truth}}")
         elif kind == "rubric":
             c["initialization_parameters"] = {"deployment_name": judge}
             c["data_mapping"] = qr
@@ -570,6 +576,55 @@ def evaluate_agent(project, oai, a, version, mode):
     return {"version": str(version), "passed": ok, "scores": rates, "report": getattr(run, "report_url", None)}
 
 
+# ----------------------------------------------------------------------------- live evaluation
+def sync_live(project, oai, a):
+    """Rule <agent>-live: on every completed response of the agent (any version), Foundry scores a sampling_rate %
+    sample (at most max_hourly_runs runs an hour) with the evaluators listed in `live`. Without `live` the rule, if
+    the pipeline made one, is switched off (kept, so its history stays)."""
+    from azure.ai.projects.models import (ContinuousEvaluationRuleAction, EvaluationRule, EvaluationRuleEventType,
+                                          EvaluationRuleFilter)
+    from azure.core.exceptions import HttpResponseError
+    rule_id, live = f"{a['name']}-live", a["evals"].get("live")
+    existing = next((r for r in project.evaluation_rules.list() if r.id == rule_id), None)
+    if not live:
+        if existing and existing.enabled:
+            project.evaluation_rules.create_or_update(id=rule_id, evaluation_rule=EvaluationRule(
+                display_name=existing.display_name, description=existing.description, action=existing.action,
+                event_type=existing.event_type, filter=existing.filter, enabled=False))
+            summary(f"- **{a['name']}**: no `live` in evals.yaml; live evaluation `{rule_id}` switched off")
+        else:
+            print(f"{a['name']}: no live evaluation configured")
+        return
+    register_evaluators(project, a)
+    crit = criteria(a["evals"], live=True)
+    key = sha(json.dumps(crit, sort_keys=True))
+    ev = next((e for e in oai.evals.list(limit=100)
+               if (e.metadata or {}).get("agent") == a["name"] and (e.metadata or {}).get("live_key") == key), None)
+    if not ev:   # a new evaluation when the live evaluators change; earlier runs stay under the previous one
+        ev = oai.evals.create(name=f"{a['name']} live evaluation",
+                              metadata={"agent": a["name"], "live_key": key, "pipeline": "agent-deployment"},
+                              data_source_config={"type": "azure_ai_source", "scenario": "responses"},
+                              testing_criteria=crit)
+    rate, hourly = live["sampling_rate"], live["max_hourly_runs"]
+    rule = EvaluationRule(
+        display_name=f"{a['name']} live evaluation ({rate}% sample)",
+        description=f"Managed by the agent-deployment pipeline (evals.yaml live): {', '.join(live['evaluators'])}",
+        action=ContinuousEvaluationRuleAction(eval_id=ev.id, max_hourly_runs=hourly, sampling_rate=rate),
+        event_type=EvaluationRuleEventType.RESPONSE_COMPLETED, filter=EvaluationRuleFilter(agent_name=a["name"]),
+        enabled=True)
+    for attempt in range(1, 5):   # a new rule is sometimes refused for a minute ("could not access the project")
+        try:
+            project.evaluation_rules.create_or_update(id=rule_id, evaluation_rule=rule)
+            break
+        except HttpResponseError as e:
+            if attempt == 4:
+                raise
+            print(f"  rule {rule_id} not accepted yet ({str(e).splitlines()[0][:160]}); retrying in 60s")
+            time.sleep(60)
+    summary(f"- **{a['name']}**: live evaluation `{rule_id}`: {rate}% of answers, at most {hourly} runs an hour, "
+            f"scored by {', '.join(live['evaluators'])} (evaluation `{ev.id}`)")
+
+
 # ----------------------------------------------------------------------------- commands
 def served_version(agent):
     """The version the gateway serves (named value agent-version-<agent>), or None."""
@@ -593,7 +648,7 @@ def latest_version(project, agent):
 
 
 def main():
-    if len(sys.argv) < 3 or sys.argv[1] not in ("gate", "report"):
+    if len(sys.argv) < 3 or sys.argv[1] not in ("gate", "report", "live"):
         sys.exit(__doc__)
     mode, name = sys.argv[1], sys.argv[2]
     only = sys.argv[3] if len(sys.argv) > 3 else None
@@ -604,6 +659,11 @@ def main():
         return
     project = AIProjectClient(endpoint=endpoint, credential=cred)
     oai = project.get_openai_client()
+    if mode == "live":
+        summary(f"### Live evaluation: project `{name}`")
+        for a in agents:
+            sync_live(project, oai, a)
+        return
     summary(f"### Evaluation ({mode}): project `{name}`")
     results, failed = {}, []
     if mode == "gate":
