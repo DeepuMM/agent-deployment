@@ -607,6 +607,12 @@ def validate_evals_v2(scope, folder, ev):
             continue
         if not e.get("ref") or (kind == "builtin") != str(e["ref"]).startswith("builtin."):
             errors.append(f"{scope}: evaluator {name}: ref is required (builtin.<name> for builtin evaluators only)")
+        if kind != "builtin" and e.get("ref"):   # the catalog name says who owns it (evaluators/README.md, Names)
+            shared, agent = str(e.get("source") or "").startswith("evaluators/"), os.path.basename(folder)
+            if shared and not e["ref"].startswith("platform-"):
+                errors.append(f"{scope}: evaluator {name}: a shared evaluator's ref starts with platform-")
+            if not shared and not e["ref"].startswith(f"{agent}-"):
+                errors.append(f"{scope}: evaluator {name}: the agent's own evaluator's ref starts with {agent}-")
         if kind != "builtin" and not os.path.isfile(path(e.get("source") or "")):
             errors.append(f"{scope}: evaluator {name}: source {e.get('source')!r} not found")
         if e.get("exclude_criteria") is not None and (kind != "rubric" or not isinstance(e["exclude_criteria"], list)):

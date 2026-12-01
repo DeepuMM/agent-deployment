@@ -265,6 +265,43 @@ def rates_of(run):
     return out
 
 
+def rescore_code(oai, a, names, cases, results):
+    """Re-score code evaluators that Foundry could not grade, without calling the agent again: a run whose rows are
+    the answers already recorded (code evaluators read everything from `item`). Results replace the errored rows."""
+    keys = ("id", "query", "ground_truth") + NESTED + ("response", "sample.tool_calls", "sample.tool_definitions",
+                                                      "sample.output_items", "agent_name", "agent_version",
+                                                      "response_id", "trace_id")
+    schema = {"type": "object", "required": ["id"], "properties": {k: {"type": "string"} for k in keys}}
+    crit = [c for c in criteria(a["evals"]) if c["name"] in names]
+    ev = find_or_create_eval(oai, a, f"{a['name']} code evaluators (re-score)", crit, schema, include_sample=False)
+    rows = []
+    for c in cases:
+        if not any(results.get(n, {}).get(c["id"], {}).get("error") for n in names):
+            continue
+        item = to_foundry(c)
+        item.update({"response": c.get("response") or "",
+                     "sample.tool_calls": json.dumps(c.get("tool_calls") or [], ensure_ascii=False),
+                     "sample.tool_definitions": json.dumps(c.get("tool_definitions") or [], ensure_ascii=False),
+                     "sample.output_items": json.dumps(c.get("output_items") or [], ensure_ascii=False)})
+        item.update({k: str(c.get(k) or "") for k in ("agent_name", "agent_version", "response_id", "trace_id")})
+        rows.append({"item": item})
+    if not rows:
+        return
+    run = oai.evals.runs.create(eval_id=ev.id, name=f"{a['name']} re-score {', '.join(names)}",
+                                metadata={"pipeline": "agent-deployment", "rescore": "true"},
+                                data_source={"type": "jsonl", "source": {"type": "file_content", "content": rows}})
+    run = wait(oai, ev.id, run.id, limit=900)
+    if run.status != "completed":
+        return
+    for it in [i.model_dump() for i in oai.evals.runs.output_items.list(eval_id=ev.id, run_id=run.id, limit=100)]:
+        di = it.get("datasource_item") or {}
+        row_id = (di.get("item") or di).get("id")
+        for res in it.get("results") or []:
+            if res.get("name") in names and res.get("score") is not None:
+                results[res["name"]][row_id] = {"score": res["score"], "passed": bool(res.get("passed")),
+                                                "error": False, "reason": res.get("reason") or "re-scored"}
+
+
 # ----------------------------------------------------------------------------- custom evaluators (in the pipeline)
 def make_case(row, di, sample, text):
     """What a custom evaluator's measure(case) receives: the dataset row (nested, as in the repository), the agent's
@@ -425,6 +462,7 @@ def evaluate_agent(project, oai, a, version, mode):
         sys.exit(f"{a['name']}: dataset ids must be unique")
     gate_eval = find_or_create_eval(oai, a, f"{a['name']} golden-set gate", criteria(ev_cfg), ITEM_SCHEMA, True)
     ds = ev_cfg["datasets"][0]
+    types = {e["name"]: e["type"] for e in ev_cfg["evaluators"]}
     tried = []
     for attempt in (1, 2):
         run = oai.evals.runs.create(
@@ -457,11 +495,20 @@ def evaluate_agent(project, oai, a, version, mode):
                 results.setdefault(res["name"], {})[case["id"]] = {
                     "score": res.get("score"), "passed": bool(res.get("passed")) and not error, "error": error,
                     "reason": res.get("reason") or (f"grader error: {(err or {}).get('code', '')}" if error else "")}
-        # Foundry's grader sometimes fails for a whole evaluator (ProviderGradingError on every row): retry once.
-        broken = [n for n, rs in results.items() if rs and all(v.get("error") for v in rs.values())]
+        # Foundry's grader sometimes fails for a whole evaluator (ProviderGradingError on every row). Code
+        # evaluators are re-scored below from these answers; a judge that failed everywhere re-runs the whole run once.
+        broken = [n for n, rs in results.items() if rs and all(v.get("error") for v in rs.values())
+                  and types.get(n) != "code"]
         if not broken or attempt == 2:
             break
         summary(f"- Foundry could not grade {', '.join(broken)} on any row (grader error); retrying the run once")
+    for _ in range(2):
+        errored = [n for n, rs in results.items() if types.get(n) == "code" and any(v.get("error") for v in rs.values())]
+        if not errored:
+            break
+        summary(f"- Foundry could not grade {', '.join(errored)} on some rows (grader error); re-scoring them "
+                "from the same answers")
+        rescore_code(oai, a, errored, cases, results)
     custom = run_custom(oai, a, cases)
     results.update(custom)
 

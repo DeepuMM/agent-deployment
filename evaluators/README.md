@@ -52,8 +52,8 @@ lists it. Custom evaluators are not registered (they run in the pipeline); their
 run of their own (`publish_custom_to_foundry`).
 
 **Names.** `ref` is the evaluator's name in the catalog, so it shows who owns it: `platform-<name>` for a shared
-evaluator, `<agent>-<name>` for an agent's own. Two different files must never share a `ref`: each registration would
-replace the other's version.
+evaluator, `<agent>-<name>` for an agent's own (`validate` checks both). Two different files must never share a
+`ref`: each registration would replace the other's version.
 
 **Changing one.**
 
@@ -419,6 +419,9 @@ being released. The live evaluation rule (sampled scoring of production answers)
 - Rows sent to Foundry must be flat (section 1).
 - Code evaluators run through the evals API of their `deployment_name`, which the AI gateway does not offer: they use a
   deployment inside the project. They call no model.
+- Foundry's grader sometimes fails a whole evaluator in a run (`ProviderGradingError` on every row, no detail). The
+  pipeline re-scores a code evaluator's failed rows from the recorded answers in a small run of their own (no agent
+  calls); a judge that failed on every row re-runs the whole Foundry run once. Rows still failing show as grader errors.
 - For agent runs a code evaluator's `sample` is empty: the answer, tool calls and ids are in `item` (`response`,
   `sample.tool_calls`, `trace_id`, ...). In the run's results the answer is the last assistant entry of `sample.output`.
 - A rubric without the ground truth must judge tone and form only; a brief that mentions facts makes it penalise correct
