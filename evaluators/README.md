@@ -17,9 +17,54 @@ evaluators/                  shared library, reused by any agent (platform-owned
   custom/*.py                reply-format
 ```
 
-In `evals.yaml`, a `source` starting with `evaluators/` is the shared library; anything else is relative to the agent's
-folder. A custom `path` starting with `evaluators.` is the shared library; anything else is a module under the agent's
-folder (`eval.custom.llm_judges.LanguageAndToneMetric` = `<agent>/eval/custom/llm_judges.py`).
+## Shared and agent evaluators
+
+An evaluator runs only when an agent's `evals.yaml` lists it. Nothing in `evaluators/` runs on its own: the root folder
+is a library, and the agent's list decides what runs for that agent. The prefix of the file reference says where the
+file is:
+
+```yaml
+evaluators:
+  # the agent's own: relative to the agent's folder
+  - {name: answer-correctness, type: prompt, ref: eval-poc-agent-answer-correctness, source: eval/prompt/answer-correctness.md}
+  - {name: language-tone,      type: custom, path: eval.custom.llm_judges.LanguageAndToneMetric}
+  # shared: starts with evaluators/ (evaluators. for custom), the repository root
+  - {name: action-match,       type: code,   ref: platform-action-match, source: evaluators/code/action_match.py}
+  - {name: reply-format,       type: custom, path: evaluators.custom.reply_format.ReplyFormatMetric}
+  # Microsoft's: no file
+  - {name: relevance,          type: builtin, ref: builtin.relevance}
+```
+
+| Written as | Looked up in | Owned by |
+|---|---|---|
+| `source: evaluators/...`, `path: evaluators....` | the repository root | the platform team: generic checks any agent can reuse (the reply contract) |
+| `source: eval/...`, `path: eval....` | the agent's folder (`eval.custom.llm_judges.X` = `<agent>/eval/custom/llm_judges.py`) | the agent's team: judges written for that agent's domain, facts and tone |
+| `ref: builtin.*` | Microsoft's catalog in Foundry | Microsoft |
+
+Where a file is stored does not decide where it runs; its `type` does: `builtin`, `prompt`, `rubric` and `code` run in
+Foundry (one run), `custom` runs in the pipeline on the same answers.
+
+**In Foundry.** At the start of each evaluation the pipeline registers each listed `prompt`, `code` and `rubric`
+evaluator in the Foundry project's evaluator catalog under its `ref`, as a new version only when the file changed.
+A shared evaluator is one catalog entry per Foundry project: every agent of that project that lists
+`platform-action-match` uses the same entry, and another project gets its own copy the first time one of its agents
+lists it. Custom evaluators are not registered (they run in the pipeline); their scores are stored in Foundry as a
+run of their own (`publish_custom_to_foundry`).
+
+**Names.** `ref` is the evaluator's name in the catalog, so it shows who owns it: `platform-<name>` for a shared
+evaluator, `<agent>-<name>` for an agent's own. Two different files must never share a `ref`: each registration would
+replace the other's version.
+
+**Changing one.**
+
+| Change | What is evaluated again (`agent-eval`, report mode) |
+|---|---|
+| a shared file in `evaluators/` | every project with a schema-2 agent; every agent that lists it uses the new version |
+| an agent's own file in `eval/`, or its `evals.yaml` | that agent's project |
+| the agent's definition (instructions, model, tools) | `agent-deploy` evaluates the new version in gate mode before it goes live |
+
+**Adding one.** For one agent's domain, put it in the agent's `eval/` folder. When a second agent needs the same check,
+move it to `evaluators/` with a `platform-` ref and point both agents at it.
 
 ## 1. Dataset row (golden set)
 
