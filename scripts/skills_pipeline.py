@@ -477,9 +477,8 @@ def release_plan(project, state):
                     + (f"; new skill versions: {', '.join(e['skills_changed'])}" if e["skills_changed"] else "")
                     + f"; tested through candidate v{e['candidate']} |")
     summary(f"### Skills release: project `{project}`\n\n"
-            + ("Waiting for approval to make these the default: hosted agents on these toolboxes get them at their next "
-               "toolbox check, prompt agents with their next agent version. Approve or reject on the run page "
-               "(Review deployments)." if change else
+            + ("Waiting for approval to make these the default: the toolboxes serve them at once (agents see them as "
+               "README Agents on toolboxes describes). Approve or reject on the run page (Review deployments)." if change else
                "Nothing changed: Foundry already serves what Git has. No approval needed.")
             + "\n\n| Item | Default now | Becomes | Changes and tests |\n|---|---|---|---|\n" + "\n".join(rows)
             + (f"\n\n**Test failures**\n" + "\n".join(f"- {x}" for x in state["test_failures"])

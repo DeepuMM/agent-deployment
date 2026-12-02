@@ -730,8 +730,9 @@ skills:                              # skills of this project; each is served at
 ```
 
 The released toolbox version lists its skills **without a version**, so it serves each skill's default: a skill
-release or rollback reaches every hosted agent on the toolbox at its next toolbox check, with no new toolbox version
-and no agent redeploy (prompt agents: through a new agent version, see [Agents on toolboxes](#agents-on-toolboxes)). A new toolbox version is created only when the toolbox itself changes (description, skill list). `tools:`
+release or rollback is what the toolbox serves at once, with no new toolbox version. When agents see it depends on
+how they use the toolbox ([Agents on toolboxes](#agents-on-toolboxes)): hosted agents loading at startup, at their next
+container; hosted agents reading the toolbox on every request, at once; prompt agents, with their next agent version. A new toolbox version is created only when the toolbox itself changes (description, skill list). `tools:`
 is not supported yet: agents keep their tools in `agent.yaml`.
 
 ### What the pipeline does
@@ -754,7 +755,7 @@ release plan in the job summary
 | Candidates pass | `approve` waits; a reviewer opens the run, reads the release plan (per skill: default now, the new version, the files added, modified or removed, where it was tested; per toolbox: what changes) and approves (Review deployments) |
 | Rejected, or no answer in 30 days | nothing changes for consumers; the next run reuses the same candidate version if the files are the same |
 | Nothing differs from Foundry | no approval; nothing changes |
-| Rollback (manual run, action `rollback`, project, skill, version) | after approval, that version is the skill's default again: every hosted agent on its toolboxes gets it at its next toolbox check. Revert the change in Git too, otherwise the next release publishes it again and the integrity check reports the difference |
+| Rollback (manual run, action `rollback`, project, skill, version) | after approval, that version is the skill's default again: the toolbox serves it at once; agents see it as for a release ([Agents on toolboxes](#agents-on-toolboxes)). Revert the change in Git too, otherwise the next release publishes it again and the integrity check reports the difference |
 | Integrity check (daily, after every promote, manual run action `check`) | per toolbox, what its consumer endpoint serves equals Git file by file, and its skill list equals Git; per skill, the default version's files equal Git. Any difference fails the run |
 
 How each step is checked, and on what:
@@ -807,20 +808,44 @@ toolboxes: [expense-policy]
 | | Hosted agent | Prompt agent |
 |---|---|---|
 | What the pipeline does | sets `TOOLBOX_ENDPOINT` (and `TOOLBOX_NAME`, `TOOLBOX_NAMES`) in the version's environment | creates the version with the Copilot harness and the toolboxes' skills, each at its **current default version** |
-| Skill versions | the toolbox's: each skill's default, read at run time | fixed in the agent version (Foundry stores the resolved version) |
-| A skill release reaches the agent | at the agent's next toolbox check (`SKILLS_REFRESH_SECONDS`, default 300), no redeploy | through a new agent version at the agent's next agent-deploy run (evaluated and approved like any change) |
-| Scripts run | in the agent's own container (below) | in Foundry's sandbox (the harness's shell) |
+| Skill versions | the toolbox's: each skill's default version, as Foundry serves it | fixed in the agent version (Foundry stores the resolved version) |
+| A skill release reaches the agent | option 1: when Foundry starts a new container (e.g. the next agent version); option 2: on the next request | through a new agent version at the agent's next agent-deploy run (evaluated and approved like any change) |
+| Scripts run | option 1: in the agent's own container; option 2: not run (read only) | in Foundry's sandbox (the harness's shell) |
 | Requires | `toolboxes:`; the agent identity's role (below) | `toolboxes:` and `harness: microsoft_copilot_preview`, chosen when the agent is created; **the harness must be enabled for the subscription** |
 
-**Hosted agents** (example: `projects/proj-default/agents/expense-claim-agent/`, built like basic-code-agent). The
-agent reads the toolbox's skill list (with a SHA-256 per file), downloads each skill's archive from the toolbox,
-checks every file against its digest, unpacks it locally and serves it with Agent Framework's `FileSkillsSource` and a
-script runner, so the model gets `load_skill`, `read_skill_resource` and `run_skill_script`. Agent Framework never
-runs scripts it receives over MCP directly (only skills on disk run scripts), hence the download. Scripts run with the
-container's Python, no shell, a 30-second limit, in the skill's folder. Every `SKILLS_REFRESH_SECONDS` the agent checks
-the toolbox again and swaps in the new files when a digest changed; if the toolbox can't be reached it keeps what it
-has, and with nothing loaded it says it can't check the claim instead of guessing. Its tool `skills_status` shows
-what is loaded.
+**Hosted agents: two ways to use the toolbox's skills.** Both read the toolbox with the agent's own identity and get
+what Foundry serves (each skill's default version); neither has a refresh of its own. Pick per use case:
+
+| | Option 1: load once at startup | Option 2: Foundry native (Agent Framework `FoundryToolbox`) |
+|---|---|---|
+| How | at container start the agent reads the toolbox's skill list, downloads each skill's archive, checks every file against the SHA-256 the toolbox lists, unpacks it and serves it as file-based skills (`FileSkillsSource` with a script runner) | Agent Framework's toolbox skills provider reads the skills from the toolbox over MCP on every request |
+| Skill scripts | **run**, in the agent's container (the model gets `run_skill_script`) | **not run**: Agent Framework never runs scripts it receives over MCP; scripts are readable text only |
+| A promoted skill version reaches the agent | when Foundry starts a new container: the next agent version (any change to the agent), or a restart | on the next request |
+| What the agent was evaluated with | exactly what it serves until its next container | the skills at evaluation time; a later skill release applies at once (gated by the skill's own tests and approval) |
+| Code in the agent | about 80 lines (download, digest check, unpack, runner): see `expense-claim-agent/src/main.py` | three lines (below) |
+| Use when | the skill's scripts do real work (calculations, formatting, validation) that should run as code | the skills are instructions and reference material, and new versions should apply at once |
+
+**Option 1** (example: `projects/proj-default/agents/expense-claim-agent/`, built like basic-code-agent). Scripts run
+with the container's Python, no shell, a 30-second limit, in the skill's folder. If the toolbox can't be reached at
+startup, the agent tries again on the next request until the first load succeeds (and says it can't check the
+claim instead of guessing meanwhile); after that its skills never change for that container. Its tool `skills_status`
+shows what it loaded (files and SHA-256).
+
+**Option 2** (same agent, skills straight from the toolbox):
+
+```python
+from agent_framework_foundry_hosting import FoundryToolbox      # reads TOOLBOX_ENDPOINT, set by the pipeline
+
+toolbox = FoundryToolbox(credential, load_tools=False)          # the toolbox's skills only (it has no tools yet)
+agent = Agent(client=FoundryChatClient(...), instructions=INSTRUCTIONS, tools=[toolbox],
+              context_providers=[toolbox.as_skills_provider(disable_caching=True, disable_load_skill_approval=True,
+                                                            disable_read_skill_resource_approval=True)],
+              default_options={"store": False})
+```
+
+`disable_caching=True` makes every request read the toolbox, so the default version applies at once; leave it out to
+read once per container (like option 1, without scripts). The approval switches are needed because a hosted agent
+runs unattended (no one approves tool calls).
 
 **Prompt agents.** Prompt agents use skills only through the Copilot harness (preview): without it Foundry stores the
 skill reference but the model doesn't use it (checked in dev). In this subscription Foundry refuses to create

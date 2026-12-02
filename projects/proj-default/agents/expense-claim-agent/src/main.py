@@ -3,11 +3,12 @@
 #
 # - The model is the project's gateway connection ("<connection>/<model>", AZURE_AI_MODEL_DEPLOYMENT_NAME, set by the
 #   pipeline from agent.yaml `model`), so every model call goes through the AI gateway.
-# - Skills: the toolbox (TOOLBOX_ENDPOINT, set by the pipeline) serves each skill's default version. This agent reads
-#   the toolbox's skill list (with a SHA-256 per file), downloads each skill's archive, checks every file against its
-#   digest, unpacks it locally and serves it as a file-based skill, so the skill's scripts can run here, in this
-#   container (Agent Framework never runs scripts it receives over MCP directly). Every SKILLS_REFRESH_SECONDS it checks
-#   the toolbox again: a skill version promoted by skills-release reaches the agent without a redeploy.
+# - Skills, loaded once at startup (README: Agents on toolboxes, option 1): the toolbox (TOOLBOX_ENDPOINT, set by the
+#   pipeline) serves each skill's default version. When the container starts, this agent reads the toolbox's skill
+#   list (with a SHA-256 per file), downloads each skill's archive, checks every file against its digest, unpacks it
+#   locally and serves it as a file-based skill, so the skill's scripts can run here, in this container (Agent
+#   Framework never runs scripts it receives over MCP directly). It keeps those skills for the container's lifetime:
+#   a skill version promoted later reaches it when Foundry starts a new container (e.g. the next agent version).
 # - The must-follow rules are in INSTRUCTIONS (always applied); the skill holds the procedure and the limits table.
 
 import asyncio
@@ -20,7 +21,6 @@ import os
 import subprocess
 import sys
 import tempfile
-import time
 import zipfile
 from typing import Any
 
@@ -76,16 +76,13 @@ def run_script(skill, script, args=None) -> str:
 
 
 class ToolboxSkillsSource(SkillsSource):
-    """The skills of one Foundry toolbox, as local file-based skills (see the top of this file)."""
+    """The skills of one Foundry toolbox, loaded once, as local file-based skills (see the top of this file)."""
 
-    def __init__(self, endpoint: str, refresh_seconds: int = 300):
+    def __init__(self, endpoint: str):
         self.endpoint = endpoint
-        self.refresh_seconds = refresh_seconds
         self.root = tempfile.mkdtemp(prefix="skills-")
         self.loaded: dict[str, dict[str, str]] = {}    # skill -> {relative path: sha256}
         self._inner: FileSkillsSource | None = None
-        self._listing_sha: str | None = None
-        self._checked = 0.0
         self.error: str | None = None
 
     def _rpc(self, method: str, params: dict | None = None) -> dict:
@@ -101,17 +98,14 @@ class ToolboxSkillsSource(SkillsSource):
             raise RuntimeError(f"toolbox {method}: HTTP {r.status_code} {json.dumps(body.get('error') or text)[:300]}")
         return body["result"]
 
-    def _sync(self) -> None:
-        """Download the toolbox's skills when what it serves changed (by the SHA-256 of every file)."""
+    def load(self) -> None:
+        """Download what the toolbox serves (each skill's default version), checking every file's SHA-256."""
         listing = self._rpc("skills/list").get("skills") or []
         served = {}
         for s in listing:
             name = s["frontmatter"]["name"]
             served[name] = {r["uri"].split(f"skill://{name}/", 1)[1]: r["digest"] for r in s.get("resources") or []}
-        sha = hashlib.sha256(json.dumps(served, sort_keys=True).encode()).hexdigest()
-        if sha == self._listing_sha:
-            return
-        target = tempfile.mkdtemp(dir=self.root)
+        target = self.root
         for name, files in served.items():
             content = self._rpc("resources/read", {"uri": f"skill://{name}.zip"})["contents"][0]
             archive = zipfile.ZipFile(io.BytesIO(base64.b64decode(content["blob"])))
@@ -126,17 +120,18 @@ class ToolboxSkillsSource(SkillsSource):
                 with open(path, "wb") as fh:
                     fh.write(data)
         self._inner = FileSkillsSource(target, script_runner=run_script)
-        self.loaded, self._listing_sha, self.error = served, sha, None
+        self.loaded, self.error = served, None
         log.info("skills loaded from the toolbox: %s", {n: sorted(f) for n, f in served.items()})
 
     async def get_skills(self, context) -> list[Any]:
-        if time.time() - self._checked > self.refresh_seconds or self._inner is None:
-            self._checked = time.time()
+        # Loaded once. Only if the toolbox couldn't be reached at startup is the load tried again, on the next
+        # request, until it succeeds; after that the skills never change for this container.
+        if self._inner is None:
             try:
-                await asyncio.to_thread(self._sync)
-            except Exception as e:   # keep serving what was loaded; the agent says so when it has nothing
+                await asyncio.to_thread(self.load)
+            except Exception as e:   # the agent says it can't check the claim instead of guessing
                 self.error = str(e)[:500]
-                log.warning("toolbox skills not refreshed: %s", self.error)
+                log.warning("toolbox skills not loaded: %s", self.error)
         return await self._inner.get_skills(context) if self._inner else []
 
 
@@ -148,7 +143,12 @@ def build_agent() -> Agent:
     if not model_name or not endpoint:
         raise RuntimeError("AZURE_AI_MODEL_DEPLOYMENT_NAME and TOOLBOX_ENDPOINT are set by the pipeline "
                            "(agent.yaml model and toolboxes).")
-    skills = ToolboxSkillsSource(endpoint, int(os.getenv("SKILLS_REFRESH_SECONDS", "300")))
+    skills = ToolboxSkillsSource(endpoint)
+    try:   # at startup; if the toolbox can't be reached now, get_skills tries again on the next request
+        skills.load()
+    except Exception as e:
+        skills.error = str(e)[:500]
+        log.warning("toolbox skills not loaded at startup: %s", skills.error)
     log.info("starting in %s (project %s), toolbox %s", os.getenv("PLATFORM_ENVIRONMENT", "local"),
              os.getenv("PLATFORM_PROJECT", "-"), os.getenv("TOOLBOX_NAME", endpoint))
 
