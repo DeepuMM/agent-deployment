@@ -30,6 +30,7 @@ Every pipeline has the same shape: `plan ─► (wait ─►) dev ─► uat ─
   agent-deploy.yml           plan ─► wait for both ─► dev ─► uat ─► prd         (dev / release agents models-demo)
   skills-release.yml         plan ─► dev ─► uat ─► prd                         (dev / release skills proj-default)
   agent-eval.yml             nightly and on evaluation changes: evaluation report of the served versions
+  kill-switch.yml            manual: suspend or reactivate an agent or tool on the gateway, or list the switches
   ci.yml
   _tool.yml, _project.yml, _agents.yml, _skills.yml     the units (shared templates)
 .github/actions/setup, tf-init             shared steps (Python, Terraform, Azure sign-in, state backend)
@@ -266,7 +267,8 @@ gateway repository's files, and stops with a clear message if the gateway isn't 
 | `scripts/model_smoke.py` | onboarding smoke test (`access`) |
 | `scripts/tool_smoke.py` | tool tests for `tool-deploy` (auth guard, owner's tests, misuse tests) |
 | `tool-deploy/terraform` | tool deployment stack (state `tool-<project>-<tool>-<env>.tfstate`) |
-| `.github/workflows/` | `tool-deploy.yml`, `use-case-onboarding.yml`, `agent-deploy.yml`, `skills-release.yml`, `agent-eval.yml`, `ci.yml`, and the units `_tool`, `_project`, `_agents`, `_skills` |
+| `.github/workflows/` | `tool-deploy.yml`, `use-case-onboarding.yml`, `agent-deploy.yml`, `skills-release.yml`, `agent-eval.yml`, `kill-switch.yml`, `ci.yml`, and the units `_tool`, `_project`, `_agents`, `_skills` |
+| `scripts/kill_switch.py` | the kill-switch workflow: `status`, `suspend`, `activate` |
 | `.github/actions/` | shared steps: `setup` (Python, Terraform, Azure sign-in), `tf-init` (state backend) |
 | `scripts/pipeline_plan.py`, `scripts/wait_for_runs.py` | what each pipeline deploys per environment; the order between the pipelines |
 | `scripts/platform_env.py`, `scripts/set_github_environment.sh` | the environment from GitHub variables; setting them |
@@ -1019,6 +1021,24 @@ in its settings says whom it may try, the gateway decides. The Postman demo and 
 The called agent's model calls count against **its** project's model quota; its rate limits and quotas count per
 calling identity. The called agent sees the calling agent, not the user behind it.
 
+### Disable an agent's identity
+
+Each Foundry agent has its own Entra agent identity (`<FOUNDRY_ACCOUNT>-<project>-<agent>-AgentIdentity`, type
+`agentIdentity`). Disabling it stops Entra issuing tokens to it, so the agent can no longer call anything as itself:
+models (hosted agents), its toolbox, tools and other agents through the gateway. Tokens it already holds work until
+they expire (about an hour). Use it when the agent itself is suspect; to stop callers reaching it, use the
+[kill-switch workflow](#the-kill-switch-workflow). An Entra admin runs (never the pipeline):
+
+```bash
+AGENT=expense-claim-agent; PROJECT=proj-default
+ID=$(az ad sp list --display-name "az-aif-tst-model-npr-01-$PROJECT-$AGENT-AgentIdentity" --query "[0].id" -o tsv)
+az rest --url "https://graph.microsoft.com/beta/servicePrincipals/$ID?\$select=displayName,accountEnabled"   # check
+az rest --method PATCH --url "https://graph.microsoft.com/beta/servicePrincipals/$ID" --body '{"accountEnabled": false}'   # disable
+az rest --method PATCH --url "https://graph.microsoft.com/beta/servicePrincipals/$ID" --body '{"accountEnabled": true}'    # enable
+```
+
+Disable the agent's identity, not the blueprint it was created from (Foundry's, shared by the project's agents).
+
 ## Add an agent
 
 1. Copy an agent folder (prompt: `projects/proj-default/agents/leave-policy-agent`; code:
@@ -1192,6 +1212,32 @@ Rules across repositories:
 - **Stop an agent:** set its kill switch `ks-agent-<agent>` to `suspended` (APIM, Named values); callers get
   `503 AI_ROUTE_SUSPENDED`. The pipeline creates it once and never resets it; the smoke test skips suspended agents.
   The model and global kill switches are the gateway repository's.
+
+### The kill-switch workflow
+
+Actions > **kill-switch** > Run workflow:
+
+| Input | |
+|---|---|
+| environment | dev, uat or prd (each has its own APIM) |
+| action | `status`: list every kill switch in that APIM and its state (read only) · `suspend`: at once · `activate`: after a reviewer approves |
+| name | the switch, typed by hand: `ks-agent-<agent>` or `ks-tool-<project>-<tool>` (run `status` to see them). The run fails if that APIM has no such switch |
+| reason | reason or incident number, required for `suspend` and `activate` |
+
+| Action | What happens |
+|---|---|
+| `suspend` | runs at once (an emergency action): the named value becomes `suspended`, callers get `503 AI_ROUTE_SUSPENDED`; nothing else changes (versions, access, the agent itself) |
+| `activate` | waits for a reviewer in `agent-<env>-release` (the release approvers), then the named value becomes `active` |
+| `status` | the table of every `ks-*` switch in that APIM: this repository's (`ks-agent-*`, `ks-tool-*`) and the gateway's (`ks-model-*`, `ks-gateway-all`, read only here) |
+
+Each change's summary records the switch, before → after, who ran it and the reason, then the full status table.
+Only this repository's switches can be changed (`ks-agent-*`, `ks-tool-*`); model and gateway switches are refused
+(the ai-gateway repository changes them). In uat and prd, the job also waits for `agent-uat`/`agent-prd`'s own
+reviewers, so a suspend there is approved too. Local equivalent: `python scripts/kill_switch.py status | suspend
+<name> <reason> | activate <name> <reason>` with the environment's `APIM_*` variables.
+
+To cut an agent off from everything it calls (models, tools, toolboxes, other agents) instead of from its callers,
+disable its Entra agent identity ([Disable an agent's identity](#disable-an-agents-identity)).
 
 ## Environments
 
