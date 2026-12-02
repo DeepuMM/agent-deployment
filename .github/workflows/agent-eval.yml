@@ -12,7 +12,7 @@ on:
   schedule:
     - cron: "30 20 * * *"     # 03:30 Bangkok
   push:
-    branches: [main, poc/eval-target-schema]    # poc branch: evaluation section trial (never merged)
+    branches: [main]
     paths:
       - "evaluators/**"
       - "projects/*/agents/*/eval/**"

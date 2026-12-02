@@ -13,7 +13,7 @@ name: skills-release
 
 on:
   push:
-    branches: [main, poc/eval-target-schema]    # poc branch: trial, dev only (never merged)
+    branches: [main]
     tags: ["v*"]
     paths: ["projects/*/skills/**", "projects/*/toolboxes/**", "scripts/skills_pipeline.py",
             ".github/workflows/skills-release.yml", ".github/workflows/_skills.yml"]
