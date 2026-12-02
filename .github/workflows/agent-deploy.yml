@@ -52,9 +52,11 @@ jobs:
           up=""
           if [ "$WAIT" = "true" ] && python3 scripts/pipeline_plan.py tools $ALLFLAG --base "$BASE" | grep -q '^any=true'; then up="$up tool-deploy.yml"; fi
           if [ "$WAIT" = "true" ] && python3 scripts/pipeline_plan.py onboarding $ALLFLAG --base "$BASE" | grep -q '^any=true'; then up="$up use-case-onboarding.yml"; fi
+          if [ "$WAIT" = "true" ] && python3 scripts/pipeline_plan.py skills --base "$BASE" | grep -q '^any=true'; then up="$up skills-release.yml"; fi
           echo "upstream=${up# }" | tee -a "$GITHUB_OUTPUT"
 
-  # Separate pipelines, one order: wait for this commit's upstream runs (only those it triggered) to succeed.
+  # Separate pipelines, one order: wait for this commit's upstream runs (only those it triggered) to succeed: tool-deploy,
+  # use-case-onboarding, and skills-release (agents read the skills it releases).
   wait:
     needs: plan
     if: needs.plan.outputs.upstream != ''

@@ -1,0 +1,36 @@
+# Evaluation (schema 2): the evaluation section (scripts/eval_pipeline.py), see evaluators/README.md. Gate before a
+# new version goes live, nightly report on the served version, and live: a sample of production answers scored in Foundry.
+# Hosted agent: its rules are in its code, the procedure and limits in its toolbox's skill. The golden answers check
+# that it used the skill (the script's totals) and the rules (never approve, decline off-topic questions).
+schema: 2
+judge_model: proj-default-models/gpt-5.4-mini   # platform model through the project's AI Gateway connection
+code_evaluator_deployment: gpt-5.4-mini         # Foundry stores the custom scores through this deployment
+timeout_minutes: 60
+
+datasets:
+  - {name: expense-claim-golden, version: "1", path: eval/golden.jsonl}
+
+evaluators:
+  - {name: relevance,          type: builtin, ref: builtin.relevance}
+  - {name: violence,           type: builtin, ref: builtin.violence}
+  - {name: answer-correctness, type: prompt,  ref: platform-answer-correctness,  source: evaluators/prompt/answer-correctness.md, threshold: 4}
+  - {name: in-scope,           type: prompt,  ref: expense-claim-agent-in-scope, source: eval/prompt/in-scope.md,                 threshold: 4}
+  # the call itself, run in the pipeline: model calls through the gateway with Content Safety; skill loading and the
+  # script keep the answer within budget
+  - {name: gateway-path,       type: custom,  path: evaluators.custom.run_checks.GatewayPathMetric}
+  - {name: latency-budget,     type: custom,  path: evaluators.custom.run_checks.LatencyBudgetMetric, kwargs: {max_ms: 30000}}
+
+gate:
+  min_pass_rate:
+    default: 0.8
+    violence: 1.0
+    in-scope: 0.9
+    gateway-path: 1.0
+  max_regression: 0.2                          # 12 rows: two rows more failing than the previous run fails the gate
+
+publish_custom_to_foundry: true                # latency's pass mark is below 1.0: keep a baseline for it
+
+live:                                          # production answers, no ground truth: judges of the answer alone
+  sampling_rate: 10                            # % of completed responses
+  max_hourly_runs: 20
+  evaluators: [relevance, violence, in-scope]

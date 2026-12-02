@@ -86,9 +86,8 @@ the commit actually triggered, and stops if one of them failed, so a project's c
 agents are deployed and a tool is published before projects connect to it. Inside a pipeline the order is set by
 `needs` (dev ─► uat ─► prd), never by matrix order; the matrix only fans out over tools or projects of one stage.
 
-skills-release has no order with the others yet: no agent uses a toolbox through the pipeline today (see
-[What comes next](#what-comes-next-agents-on-toolboxes)). When agents use toolboxes, agent-deploy will wait for this
-commit's skills-release run as it waits for onboarding.
+agent-deploy also waits for this commit's skills-release run, when the commit triggered one, so an agent is evaluated
+with the skills the same commit releases ([Agents on toolboxes](#agents-on-toolboxes)).
 
 **When a run stops, nothing has changed yet** if it stops in a plan: a model isn't registered or has no capacity left,
 a tool isn't published or isn't shared with the project, a shared fragment is missing on the gateway, names collide,
@@ -373,7 +372,8 @@ shows the expected and actual result per project.
 | `proj-default` | `proj-default` (adopted: existed before onboarding) | `proj-default-models` | `ai/proj-default` | 20,000 | `violence: 2` |
 
 Agents: `models-demo`: `demo-assistant` (prompt), `basic-code-agent` (hosted, code); `proj-default`:
-`expense-policy-agent`, `leave-policy-agent` (prompt).
+`expense-policy-agent`, `leave-policy-agent` (prompt), `expense-claim-agent` (hosted, skills from the toolbox
+`expense-policy`). Skills and toolboxes: `proj-default`: skill `expense-claim-check`, toolbox `expense-policy`.
 
 ## Agent kinds
 
@@ -473,6 +473,8 @@ lowest precedence first:
 | `AI_GATEWAY_URL` | `https://apim-agents-3471ad.azure-api.net` |
 | `AI_GATEWAY_PROJECT_URL` | `https://apim-agents-3471ad.azure-api.net/ai/models-demo` (the project's agent API) |
 | `AI_GATEWAY_AGENTS_SCOPE` | `<AGENTS_APP_ID>/.default`: token scope for calling other agents through the gateway ([Agents calling agents](#agents-calling-agents)) |
+| `TOOLBOX_NAMES` | agents with `toolboxes`: their names, comma-separated |
+| `TOOLBOX_NAME`, `TOOLBOX_ENDPOINT` | agents with exactly one toolbox: its name and MCP endpoint `<project endpoint>/toolboxes/<t>/mcp?api-version=v1` (the toolbox's default version) ([Agents on toolboxes](#agents-on-toolboxes)) |
 | `FOUNDRY_PROJECT_ENDPOINT` | set by Foundry in the container (the project the agent runs in), with the agent's managed identity |
 
 Model calls never need the gateway URL: the agent calls its project with `AZURE_AI_MODEL_DEPLOYMENT_NAME`, and the
@@ -668,7 +670,7 @@ Prompts are kept in Git, versioned, reviewed, tested and released by a pipeline,
 |---|---|---|---|
 | **Agent instructions** (`agents/<agent>/instructions.md`) | the agent's role and the rules it must always follow (always in context) | part of each agent version; the gateway serves the approved one | agent-deploy |
 | **Skills** (`skills/<skill>/`) | reusable guidance shared by several agents: steps (`SKILL.md`), reference files (tables, policies, templates) and scripts | each change is a new skill version that never changes; consumers get the skill's **default version** | skills-release |
-| **Toolboxes** (`toolboxes/<toolbox>.yaml`) | the set of skills an agent connects to (tools later, see [What comes next](#what-comes-next-agents-on-toolboxes)) | each change is a new toolbox version; consumers get the toolbox's default version, and through it each skill's default | skills-release |
+| **Toolboxes** (`toolboxes/<toolbox>.yaml`) | the set of skills an agent connects to (tools later; see [Agents on toolboxes](#agents-on-toolboxes)) | each change is a new toolbox version; consumers get the toolbox's default version, and through it each skill's default | skills-release |
 
 A must-follow rule never lives only in a skill: the agent decides when to load a skill, so it may not. Skills are
 Foundry Skills (preview: every call carries `Foundry-Features: Skills=V1Preview`); toolboxes are Foundry Toolboxes.
@@ -728,8 +730,8 @@ skills:                              # skills of this project; each is served at
 ```
 
 The released toolbox version lists its skills **without a version**, so it serves each skill's default: a skill
-release or rollback reaches every agent on the toolbox at its next call, with no new toolbox version and no agent
-redeploy. A new toolbox version is created only when the toolbox itself changes (description, skill list). `tools:`
+release or rollback reaches every hosted agent on the toolbox at its next toolbox check, with no new toolbox version
+and no agent redeploy (prompt agents: through a new agent version, see [Agents on toolboxes](#agents-on-toolboxes)). A new toolbox version is created only when the toolbox itself changes (description, skill list). `tools:`
 is not supported yet: agents keep their tools in `agent.yaml`.
 
 ### What the pipeline does
@@ -752,7 +754,7 @@ release plan in the job summary
 | Candidates pass | `approve` waits; a reviewer opens the run, reads the release plan (per skill: default now, the new version, the files added, modified or removed, where it was tested; per toolbox: what changes) and approves (Review deployments) |
 | Rejected, or no answer in 30 days | nothing changes for consumers; the next run reuses the same candidate version if the files are the same |
 | Nothing differs from Foundry | no approval; nothing changes |
-| Rollback (manual run, action `rollback`, project, skill, version) | after approval, that version is the skill's default again: every agent on its toolboxes gets it at its next call. Revert the change in Git too, otherwise the next release publishes it again and the integrity check reports the difference |
+| Rollback (manual run, action `rollback`, project, skill, version) | after approval, that version is the skill's default again: every hosted agent on its toolboxes gets it at its next toolbox check. Revert the change in Git too, otherwise the next release publishes it again and the integrity check reports the difference |
 | Integrity check (daily, after every promote, manual run action `check`) | per toolbox, what its consumer endpoint serves equals Git file by file, and its skill list equals Git; per skill, the default version's files equal Git. Any difference fails the run |
 
 How each step is checked, and on what:
@@ -794,18 +796,51 @@ skill's default changes what every toolbox that doesn't pin it serves, at once.
 3. Merge: skills-release publishes and tests the candidates in dev and waits for approval with the release plan.
 4. Approve: the candidates become the defaults; the integrity check confirms Foundry serves exactly Git.
 
-### What comes next: agents on toolboxes
+### Agents on toolboxes
 
-No agent uses a toolbox through the pipeline yet; the skills are released and served, ready for that step:
+An agent lists its toolboxes in `agent.yaml` (toolboxes of its own project):
 
-- `agent.yaml` lists the toolboxes an agent uses. A hosted agent gets the toolbox endpoint
-  (`TOOLBOX_ENDPOINT`, `{project endpoint}/toolboxes/<t>/mcp?api-version=v1`) and loads skills from it (Agent
-  Framework `FoundryToolbox`). A prompt agent gets the toolbox as an MCP tool; prompt agents that run skill scripts
-  use the Copilot harness (preview, chosen when the agent is created).
-- The agent's identity needs **Foundry User** on the project to call the toolbox endpoint (an Azure role assignment:
-  a script for an owner to run, not the pipeline).
-- When a skill is released, every agent whose toolboxes list it is evaluated again (agent-eval's report) and
-  agent-deploy waits for this commit's skills-release run.
+```yaml
+toolboxes: [expense-policy]
+```
+
+| | Hosted agent | Prompt agent |
+|---|---|---|
+| What the pipeline does | sets `TOOLBOX_ENDPOINT` (and `TOOLBOX_NAME`, `TOOLBOX_NAMES`) in the version's environment | creates the version with the Copilot harness and the toolboxes' skills, each at its **current default version** |
+| Skill versions | the toolbox's: each skill's default, read at run time | fixed in the agent version (Foundry stores the resolved version) |
+| A skill release reaches the agent | at the agent's next toolbox check (`SKILLS_REFRESH_SECONDS`, default 300), no redeploy | through a new agent version at the agent's next agent-deploy run (evaluated and approved like any change) |
+| Scripts run | in the agent's own container (below) | in Foundry's sandbox (the harness's shell) |
+| Requires | `toolboxes:`; the agent identity's role (below) | `toolboxes:` and `harness: microsoft_copilot_preview`, chosen when the agent is created; **the harness must be enabled for the subscription** |
+
+**Hosted agents** (example: `projects/proj-default/agents/expense-claim-agent/`, built like basic-code-agent). The
+agent reads the toolbox's skill list (with a SHA-256 per file), downloads each skill's archive from the toolbox,
+checks every file against its digest, unpacks it locally and serves it with Agent Framework's `FileSkillsSource` and a
+script runner, so the model gets `load_skill`, `read_skill_resource` and `run_skill_script`. Agent Framework never
+runs scripts it receives over MCP directly (only skills on disk run scripts), hence the download. Scripts run with the
+container's Python, no shell, a 30-second limit, in the skill's folder. Every `SKILLS_REFRESH_SECONDS` the agent checks
+the toolbox again and swaps in the new files when a digest changed; if the toolbox can't be reached it keeps what it
+has, and with nothing loaded it says it can't check the claim instead of guessing. Its tool `skills_status` shows
+what is loaded.
+
+**Prompt agents.** Prompt agents use skills only through the Copilot harness (preview): without it Foundry stores the
+skill reference but the model doesn't use it (checked in dev). In this subscription Foundry refuses to create
+harness agents ("not enabled for this subscription"), so `validate` asks for `harness: microsoft_copilot_preview`
+and deploy then fails with Foundry's message until the harness is enabled. agent-deploy's triggers leave out `skills/`
+and `toolboxes/`: a prompt agent on a toolbox gets a new skill version at its next agent-deploy run (a manual run or
+any change to the project's agents).
+
+**The agent's identity needs Foundry User on the Foundry project** to read its toolboxes (each agent has its own Entra
+agent identity, `instance_identity` in Foundry). deploy checks it for every agent with `toolboxes` and, when it is
+missing, stops with the exact command for an owner (the pipeline makes no role assignments), then re-run the job:
+
+```bash
+az role assignment create --assignee-object-id <agent identity> --assignee-principal-type ServicePrincipal \
+  --role "Foundry User" --scope /subscriptions/<sub>/resourceGroups/<rg>/providers/Microsoft.CognitiveServices/accounts/<account>/projects/<project>
+```
+
+**Order and evaluation.** agent-deploy waits for this commit's skills-release run. A hosted agent is evaluated with
+whatever its toolbox serves at that moment; a skill release itself is gated by the skill's own tests and approval,
+and agent-eval's nightly report evaluates the served agents with the skills they then get.
 
 ## Call an agent through the gateway
 

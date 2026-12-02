@@ -119,7 +119,12 @@ PLATFORM_ENV = {
     "AI_GATEWAY_URL": "the AI gateway, https://<apim>.azure-api.net",
     "AI_GATEWAY_PROJECT_URL": "the project's agent API on the gateway, <AI_GATEWAY_URL>/<gateway.path>",
     "AI_GATEWAY_AGENTS_SCOPE": "token scope for calling other agents through the gateway, <agent app client ID>/.default",
+    "TOOLBOX_NAMES": "the agent's toolboxes (agent.yaml toolboxes), comma-separated",
+    "TOOLBOX_NAME": "with exactly one toolbox: its name (Agent Framework FoundryToolbox reads it)",
+    "TOOLBOX_ENDPOINT": "with exactly one toolbox: its MCP endpoint, <project endpoint>/toolboxes/<t>/mcp?api-version=v1 "
+                        "(the toolbox's default version, so each skill's default version)",
 }
+HARNESS = "microsoft_copilot_preview"     # prompt agents use skills only through the Copilot harness (preview)
 RESERVED_ENV = set(PLATFORM_ENV) | {"FOUNDRY_PROJECT_ENDPOINT"}
 ENV_LINE = re.compile(r"^\s*(?:export\s+)?([A-Za-z_][A-Za-z0-9_]*)\s*=\s*(.*?)\s*$")
 
@@ -172,7 +177,27 @@ def hosted_environment(a, p=None, environment=None):
             values["AI_GATEWAY_PROJECT_URL"] = f"https://{apim}.azure-api.net/{(p.get('gateway') or {}).get('path', '')}"
     if os.environ.get("AGENTS_APP_ID"):   # calling other agents whose access lists gateway: token for the agent app
         values["AI_GATEWAY_AGENTS_SCOPE"] = f"{os.environ['AGENTS_APP_ID']}/.default"
+    toolboxes = a.get("toolboxes") or []
+    if toolboxes:   # the agent's skills (and later tools) come from its toolboxes, released by skills-release
+        values["TOOLBOX_NAMES"] = ",".join(toolboxes)
+        if len(toolboxes) == 1 and p:
+            values["TOOLBOX_NAME"] = toolboxes[0]
+            values["TOOLBOX_ENDPOINT"] = toolbox_endpoint(p, toolboxes[0])
     return values
+
+
+def toolbox_endpoint(p, toolbox):
+    """A toolbox's MCP endpoint (consumer): serves the toolbox's default version, so each skill's default version."""
+    return f"{p['foundry_project_endpoint']}/toolboxes/{toolbox}/mcp?api-version=v1"
+
+
+def project_toolboxes(project):
+    """The project's toolboxes (projects/<p>/toolboxes/<t>.yaml, released by skills-release): name -> definition."""
+    out = {}
+    for f in sorted(glob.glob(os.path.join(PROJECTS, project, "toolboxes", "*.yaml"))):
+        t = yaml.safe_load(open(f, encoding="utf-8")) or {}
+        out[os.path.splitext(os.path.basename(f))[0]] = t
+    return out
 
 
 def load_agent(folder, p=None):
@@ -181,6 +206,7 @@ def load_agent(folder, p=None):
     a["env_files"] = env_files(folder)
     a["kind"] = a.get("kind", "prompt")
     a["access"] = a.get("access", ["gateway"])
+    a["toolboxes"] = a.get("toolboxes") or []
     # One word for each combination: gateway, foundry, or gateway+foundry (either token is accepted).
     a["access_mode"] = "+".join(x for x in ACCESS if x in (a["access"] if isinstance(a["access"], list) else []))
     a["instructions"] = read(folder, a["instructions_file"]) if a.get("instructions_file") else ""
@@ -204,6 +230,8 @@ def load_agent(folder, p=None):
         identity = {"model": a.get("model"), "instructions": a["instructions"], "description": a.get("description")}
         if a.get("tools"):   # only when set, so agents without tools keep their existing definition hash
             identity["tools"] = a["tools"]
+        if a["toolboxes"]:   # likewise; deploy adds the skill versions they resolve to (fixed per agent version)
+            identity.update(toolboxes=a["toolboxes"], harness=a.get("harness"))
     a["definition_sha256"] = hashlib.sha256(json.dumps(identity, sort_keys=True).encode()).hexdigest()
     return a
 
@@ -701,6 +729,7 @@ def validate(names):
                 errors.append(f"{n}/{an}: instructions are empty or too short")
             elif a["kind"] == "hosted":
                 errors += validate_hosted(f"{n}/{an}", a)
+            errors += validate_toolboxes(f"{n}/{an}", n, a)
             for e in a.get("env_files") or {}:
                 if a["kind"] != "hosted":
                     errors.append(f"{n}/{an}: env/{e}.env: environment files are for hosted agents (a prompt agent has "
@@ -739,6 +768,46 @@ def validate(names):
     print(f"OK: {len(names)} project(s)")
 
 
+def validate_toolboxes(scope, project, a):
+    """agent.yaml toolboxes: toolboxes of the agent's project (projects/<p>/toolboxes/<t>.yaml). A hosted agent reads them
+    at run time (TOOLBOX_ENDPOINT); a prompt agent uses their skills only through the Copilot harness (harness:
+    microsoft_copilot_preview, chosen when the agent is created), with the skill versions fixed per agent version."""
+    errors, boxes = [], project_toolboxes(project)
+    if not isinstance(a["toolboxes"], list) or any(not isinstance(t, str) for t in a["toolboxes"]):
+        return [f"{scope}: toolboxes must be a list of toolbox names"]
+    for t in a["toolboxes"]:
+        if t not in boxes:
+            errors.append(f"{scope}: toolbox {t} is not in projects/{project}/toolboxes/ (released by skills-release)")
+    if a.get("harness") not in (None, HARNESS):
+        errors.append(f"{scope}: harness must be {HARNESS} (or left out)")
+    if a.get("harness") and a["kind"] != "prompt":
+        errors.append(f"{scope}: harness is for prompt agents (a hosted agent runs its own code)")
+    if a["toolboxes"] and a["kind"] == "prompt" and a.get("harness") != HARNESS:
+        errors.append(f"{scope}: a prompt agent uses toolbox skills only through the Copilot harness: set harness: "
+                      f"{HARNESS} (preview; Foundry must have it enabled for the subscription, and it can be chosen "
+                      "only when the agent is created)")
+    return errors
+
+
+def prompt_skills(p, project, a):
+    """A prompt agent's skills: every skill its toolboxes list (Git), at the skill's current default version in Foundry.
+    Fixed in the agent version (Foundry stores the resolved version), so a new default reaches the agent through a new
+    agent version: evaluated, approved, then served."""
+    import requests as rq
+    boxes, out = project_toolboxes(p["folder"]), []
+    token = cred.get_token("https://ai.azure.com/.default").token
+    for t in a["toolboxes"]:
+        for s in boxes[t].get("skills") or []:
+            r = rq.get(f"{p['foundry_project_endpoint']}/skills/{s}", params={"api-version": "v1"}, timeout=60,
+                       headers={"Authorization": f"Bearer {token}", "Foundry-Features": "Skills=V1Preview"})
+            if r.status_code != 200:
+                sys.exit(f"{a['name']}: skill {s} (toolbox {t}) is not in Foundry yet: run skills-release first "
+                         f"({r.status_code})")
+            if s not in [x["name"] for x in out]:
+                out.append({"name": s, "version": str(r.json()["default_version"])})
+    return out
+
+
 # ----------------------------------------------------------------------------- Foundry
 def deploy(name):
     from azure.ai.projects import AIProjectClient
@@ -750,6 +819,9 @@ def deploy(name):
     registry = {k: tool_registry(k) for k in sorted(used)}
     state = {}
     for a in p["agents"]:
+        if a["kind"] == "prompt" and a["toolboxes"]:   # the skill versions are part of what is evaluated and approved
+            a["skills"] = prompt_skills(p, name, a)
+            a["definition_sha256"] = hashlib.sha256((a["definition_sha256"] + json.dumps(a["skills"])).encode()).hexdigest()
         served = served_version(a["name"])
         try:
             versions = list(project.agents.list_versions(a["name"]))
@@ -770,10 +842,47 @@ def deploy(name):
             v = project.agents.create_version(
                 agent_name=a["name"], description=a["description"],
                 definition=PromptAgentDefinition(model=a["model"], instructions=a["instructions"],
-                                                 tools=mcp_tools(p, a, registry) or None), metadata=metadata)
+                                                 tools=mcp_tools(p, a, registry) or None) if not a["toolboxes"] else
+                # toolbox skills: the Copilot harness and the resolved skill versions (raw mapping: preview fields)
+                PromptAgentDefinition({"kind": "prompt", "model": a["model"], "instructions": a["instructions"],
+                                       "tools": mcp_tools(p, a, registry) or [], "harness": {"type": a["harness"]},
+                                       "skills": a["skills"]}), metadata=metadata)
         summary(f"**{a['name']}**: deployed Foundry agent version {v.version} (not live until it passes evaluation)")
         state[a["name"]] = {"version": str(v.version), "new": True}
     save_state(name, "versions", state)
+    toolbox_access(p, project)
+
+
+FOUNDRY_USER = "53ca6127-db72-4b80-b1b0-d745d6d5456d"   # built-in role Foundry User (formerly Azure AI User)
+
+
+def toolbox_access(p, project):
+    """An agent that uses toolboxes calls the toolbox endpoint with its own Entra agent identity, which needs Foundry
+    User on the Foundry project. Role assignments are made by an owner, not the pipeline: stop here with the command."""
+    scope = (f"/subscriptions/{env('FOUNDRY_SUBSCRIPTION_ID')}/resourceGroups/{env('FOUNDRY_RESOURCE_GROUP')}/providers/"
+             f"Microsoft.CognitiveServices/accounts/{env('FOUNDRY_ACCOUNT')}/projects/{foundry_project(p)}")
+    missing = []
+    for a in [x for x in p["agents"] if x["toolboxes"]]:
+        principal = ((project.agents.get(agent_name=a["name"]).as_dict().get("instance_identity") or {})
+                     .get("principal_id"))
+        if not principal:
+            missing.append(f"# {a['name']}: no agent identity yet (Foundry creates it with the agent)")
+            continue
+        token = cred.get_token("https://management.azure.com/.default").token
+        r = requests.get(f"https://management.azure.com{scope}/providers/Microsoft.Authorization/roleAssignments",
+                         params={"api-version": "2022-04-01", "$filter": f"assignedTo('{principal}')"},
+                         headers={"Authorization": f"Bearer {token}"}, timeout=60)
+        roles = [x["properties"]["roleDefinitionId"].rsplit("/", 1)[-1] for x in r.json().get("value", [])] if r.ok else []
+        if FOUNDRY_USER in roles:
+            print(f"{a['name']}: agent identity {principal} holds Foundry User on the project (toolboxes)")
+        else:
+            missing.append(f"az role assignment create --assignee-object-id {principal} --assignee-principal-type "
+                           f"ServicePrincipal --role \"Foundry User\" --scope {scope}   # {a['name']}")
+    if missing:
+        summary("**Toolbox access missing.** These agents read their toolboxes with their own identity, which needs "
+                "Foundry User on the Foundry project. An owner runs (the pipeline makes no role assignments), then "
+                "re-runs this job:\n\n```bash\n" + "\n".join(missing) + "\n```")
+        sys.exit("Toolbox access missing for: " + ", ".join(m.rsplit("# ", 1)[-1] for m in missing))
 
 
 def foundry_request(p, method, path, body=None, content_type="application/json"):
