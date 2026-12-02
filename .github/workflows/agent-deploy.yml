@@ -16,9 +16,9 @@ on:
   push:
     branches: [main, poc/eval-target-schema]    # poc branch: evaluation section trial, dev only (never merged)
     tags: ["v*"]
-    paths: ["projects/**", "!projects/*/tools/**", "templates/**"]
+    paths: ["projects/**", "!projects/*/tools/**", "!projects/*/skills/**", "!projects/*/toolboxes/**", "templates/**"]
   pull_request:
-    paths: ["projects/**", "!projects/*/tools/**", "templates/**"]
+    paths: ["projects/**", "!projects/*/tools/**", "!projects/*/skills/**", "!projects/*/toolboxes/**", "templates/**"]
   workflow_dispatch:
 
 permissions:

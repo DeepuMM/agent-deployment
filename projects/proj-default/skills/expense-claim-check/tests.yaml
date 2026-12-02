@@ -1,0 +1,15 @@
+# Release tests for the skill (not uploaded to Foundry). See README "Skills (PromptOps)".
+tests:                     # the model answers with the skill as the candidate toolbox serves it
+  - input: "I stayed 2 nights in a hotel in Chiang Mai at 3,000 THB per night. Is that within policy?"
+    must_contain_any: ["2,500", "2500"]
+  - input: "My hotel in Singapore was USD 150 a night. Is that OK?"
+    must_contain_any: ["within", "allowed", "fine", "yes"]
+  - input: "Can I claim a taxi receipt from 45 days ago?"
+    must_contain_any: ["30 days"]
+scripts:                   # run offline on the pipeline runner, in a copy of the skill's files
+  - run: python scripts/check_claim.py --category hotel-domestic --amount 3000 --units 2
+    expect_contains: ['"within_policy": false', '"total_over": 1000.0']
+  - run: python scripts/check_claim.py --category hotel-international --amount 150
+    expect_contains: '"within_policy": true'
+  - run: python scripts/check_claim.py --category casino --amount 10
+    expect_exit: 2

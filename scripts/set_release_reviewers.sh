@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
-# Sets who approves agent releases in an environment: the GitHub environment agent-<env>-release, in which
+# Sets who approves agent and skill releases in an environment: the GitHub environment agent-<env>-release, in which
 # agent-deploy's approve job runs (_agents.yml) after evaluation and before the gateway switches to new agent
-# versions. The environment holds no variables and no Azure sign-in; it exists only for its required reviewers.
+# versions, and skills-release's approve job (_skills.yml) before candidate skill versions become the defaults. The
+# environment holds no variables and no Azure sign-in; it exists only for its required reviewers.
 # Run by a repository admin (gh auth login) when an environment is created or its approvers change. Replaces the
 # reviewer list; run it before the first agent-deploy run in that environment, otherwise GitHub creates the
 # environment without reviewers and releases go through unapproved.

@@ -1,6 +1,6 @@
 """What one pipeline must deploy, per environment, for its workflow's matrices.
 
-  pipeline_plan.py <tools|onboarding|agents> [--all] [--base <sha>]
+  pipeline_plan.py <tools|onboarding|agents|skills> [--all] [--base <sha>]
 
 Prints key=value lines for $GITHUB_OUTPUT: dev, uat, prd, each a JSON list for strategy.matrix.include, and any
 (true when something is to be deployed). An entry is {"project": <p>} (onboarding, agents) or {"project": <p>,
@@ -10,7 +10,9 @@ PLATFORM_ENVIRONMENTS, default dev) and the project's project.yaml environments,
 What counts as changed since <base> (--all, or no usable base: everything):
   tools       projects/<p>/tools/<t>/**; everything when tool-deploy/ or scripts/tool_smoke.py changed
   onboarding  projects/<p>/project.yaml; everything when onboarding/ changed
-  agents      projects/<p>/** outside tools/; everything when templates/ changed
+  agents      projects/<p>/** outside tools/, skills/ and toolboxes/; everything when templates/ changed
+  skills      projects/<p>/skills/** and projects/<p>/toolboxes/** (projects that have either); everything when
+              scripts/skills_pipeline.py changed
 """
 import glob
 import json
@@ -24,7 +26,9 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 ENVIRONMENTS = ("dev", "uat", "prd")
 # The stages the platform offers (repository variable PLATFORM_ENVIRONMENTS); a project's environments only restricts.
 OFFERED = [e.strip() for e in os.environ.get("PLATFORM_ENVIRONMENTS", "dev").split(",") if e.strip()] or ["dev"]
-SHARED = {"tools": ("tool-deploy/", "scripts/tool_smoke.py"), "onboarding": ("onboarding/",), "agents": ("templates/",)}
+SHARED = {"tools": ("tool-deploy/", "scripts/tool_smoke.py"), "onboarding": ("onboarding/",), "agents": ("templates/",),
+          "skills": ("scripts/skills_pipeline.py",)}
+OWN_PIPELINE = ("tools", "skills", "toolboxes")   # project folders released by their own pipelines, not agent-deploy
 
 
 def projects():
@@ -54,9 +58,14 @@ def entries(kind, files, envs):
         return [{"project": p, "tool": t} for p, t in tools if p in envs]
     if kind == "onboarding":
         names = [p for p in envs if everything or f"projects/{p}/project.yaml" in files]
+    elif kind == "skills":
+        has = {p for p in envs if glob.glob(f"projects/{p}/skills/*/SKILL.md", root_dir=ROOT)
+               or glob.glob(f"projects/{p}/toolboxes/*.yaml", root_dir=ROOT)}
+        names = [p for p in envs if p in has and (everything or any(
+            f.startswith((f"projects/{p}/skills/", f"projects/{p}/toolboxes/")) for f in files))]
     else:
         names = [p for p in envs if everything or any(
-            f.startswith(f"projects/{p}/") and not f.startswith(f"projects/{p}/tools/") for f in files)]
+            f.startswith(f"projects/{p}/") and f.split("/")[2] not in OWN_PIPELINE for f in files)]
     return [{"project": p} for p in names]
 
 
@@ -71,6 +80,6 @@ def main(argv):
 
 
 if __name__ == "__main__":
-    if len(sys.argv) < 2 or sys.argv[1] not in ("tools", "onboarding", "agents"):
+    if len(sys.argv) < 2 or sys.argv[1] not in ("tools", "onboarding", "agents", "skills"):
         sys.exit(__doc__)
     main(sys.argv[1:])

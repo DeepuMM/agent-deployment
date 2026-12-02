@@ -10,7 +10,7 @@ routing, limits). See its README for the APIM structure, the policy fragments an
 
 ## Pipelines
 
-Three pipelines, one per kind of deployment, each its own GitHub Actions workflow and its own run. All sign in to
+Four pipelines, one per kind of deployment, each its own GitHub Actions workflow and its own run. All sign in to
 Azure with GitHub OIDC (no secrets).
 
 | Pipeline | Deploys | Unit (one item, one environment) | GitHub environment | Terraform state |
@@ -18,7 +18,8 @@ Azure with GitHub OIDC (no secrets).
 | **tool-deploy** | each changed project-owned tool on the gateway (API `tools/<project>/<tool>/mcp`, access per calling agent (role `tool.<project>.<tool>`), `shared_with`, kill switch, registry entry), then the tool tests: another identity refused, the owner's tests and misuse tests. See [Tools](#tools-project-owned-mcp-servers) | `_tool.yml` | `model-<env>` | `tool-<project>-<tool>-<env>.tfstate` |
 | **use-case-onboarding** | each project whose `project.yaml` changed: the Foundry project, its model API (limits, content safety), its allocation, the AI Gateway connection, a connection per tool in `tools.use`; then a temporary agent answers through each model, another identity is refused, and the Developer Portal is published | `_project.yml` | `model-<env>` | `ai-gateway-model-access-<project>-<env>.tfstate` |
 | **agent-deploy** | each project with agent changes: validate; new Foundry versions for changed agents (hosted: image built in the environment's registry); **evaluation gate** (every evaluator at `min_pass_rate`, else the gateway keeps the previous version); **approval** of the new versions with their scores (environment `agent-<env>-release`); register the agent API `ai/<project>` pinned to the evaluated versions, kill switches, product (and lists the agent roles callers need); Developer Portal; smoke tests through the gateway with each agent's access checks (and the wrong credentials refused) | `_agents.yml` | `agent-<env>`, `agent-<env>-release` (approval) | none (APIM and Foundry are the record) |
-| `ci` | checks on every pull request and merge, no Azure: every definition valid, hosted agents compile, Terraform plan tests | — | — | — |
+| **skills-release** | each project whose skills or toolboxes changed: validate, security scan, script tests; changed skills published as new versions (not the default) and tested through a candidate toolbox version; **approval** with the release plan (environment `agent-<env>-release`); the candidates become the defaults; integrity check (Foundry serves exactly what Git has). Also rollback and a daily integrity check. See [Skills (PromptOps)](#skills-promptops) | `_skills.yml` | `agent-<env>`, `agent-<env>-release` (approval) | none (Foundry is the record) |
+| `ci` | checks on every pull request and merge, no Azure: every definition valid (skills: also the security scan and script tests), hosted agents compile, Terraform plan tests | — | — | — |
 
 Every pipeline has the same shape: `plan ─► (wait ─►) dev ─► uat ─► prd`, one box per tool or project in each stage.
 
@@ -27,19 +28,22 @@ Every pipeline has the same shape: `plan ─► (wait ─►) dev ─► uat ─
   tool-deploy.yml            plan ─► dev ─► uat ─► prd                         (dev / deploy models-demo/ms-learn)
   use-case-onboarding.yml    plan ─► wait for tool-deploy ─► dev ─► uat ─► prd  (dev / onboard models-demo)
   agent-deploy.yml           plan ─► wait for both ─► dev ─► uat ─► prd         (dev / release agents models-demo)
+  skills-release.yml         plan ─► dev ─► uat ─► prd                         (dev / release skills proj-default)
+  agent-eval.yml             nightly and on evaluation changes: evaluation report of the served versions
   ci.yml
-  _tool.yml, _project.yml, _agents.yml     the units (shared templates)
+  _tool.yml, _project.yml, _agents.yml, _skills.yml     the units (shared templates)
 .github/actions/setup, tf-init             shared steps (Python, Terraform, Azure sign-in, state backend)
 ```
 
 ### Triggers
 
-| Event | tool-deploy | use-case-onboarding | agent-deploy |
-|---|---|---|---|
-| pull request | plans for the changed tools | plans for the changed projects | validation of the changed projects |
-| merge to `main` | dev: `projects/<p>/tools/<t>/**` (all tools when `tool-deploy/` changed) | dev: `projects/<p>/project.yaml` (all projects when `onboarding/` changed) | dev: anything else under `projects/<p>/` (all projects when `templates/` changed) |
-| release tag `v*` | everything: dev, then uat, then prd | everything: dev, uat, prd | everything: dev, uat, prd |
-| manual run | everything, dev | everything, dev | everything, dev |
+| Event | tool-deploy | use-case-onboarding | agent-deploy | skills-release |
+|---|---|---|---|---|
+| pull request | plans for the changed tools | plans for the changed projects | validation of the changed projects | validation, security scan and script tests of the changed projects |
+| merge to `main` | dev: `projects/<p>/tools/<t>/**` (all tools when `tool-deploy/` changed) | dev: `projects/<p>/project.yaml` (all projects when `onboarding/` changed) | dev: anything else under `projects/<p>/` except `tools/`, `skills/`, `toolboxes/` (all projects when `templates/` changed) | dev: `projects/<p>/skills/**`, `projects/<p>/toolboxes/**` (all projects with skills when `scripts/skills_pipeline.py` changed) |
+| release tag `v*` | everything: dev, then uat, then prd | everything: dev, uat, prd | everything: dev, uat, prd | every project with skills: dev, uat, prd |
+| manual run | everything, dev | everything, dev | everything, dev | release (every project with skills, or one), rollback, or check; dev |
+| schedule | — | — | — | daily integrity check, dev (from `main` only) |
 
 `plan` (`scripts/pipeline_plan.py`) lists, per environment, what to deploy: every stage the platform offers
 (`PLATFORM_ENVIRONMENTS`), minus any a project leaves out with `environments:` in its `project.yaml`.
@@ -52,19 +56,21 @@ tool-deploy. The boxes of a stage run one at a time (`max-parallel: 1`, so APIM 
 written by two at once) and independently (`fail-fast: false`: one project failing doesn't stop the others; the
 next stage starts only if every box succeeded).
 
-| The merge changes | tool-deploy | use-case-onboarding | agent-deploy |
-|---|---|---|---|
-| `projects/a/agents/x/instructions.md` | — | — | 1 run: dev [a] |
-| `projects/a/agents/**` and `projects/b/agents/**` | — | — | 1 run: dev [a, b] |
-| `projects/a/project.yaml` | — | 1 run: dev [a] | 1 run: dev [a], after onboarding |
-| `projects/a/project.yaml` and `projects/b/project.yaml` | — | 1 run: dev [a, b] | 1 run: dev [a, b], after onboarding |
-| `projects/a/tools/t/tool.yaml` | 1 run: dev [a/t] | — | — |
-| `projects/a/tools/t/**`, `projects/a/project.yaml` (`tools.use`) and `projects/a/agents/**` | 1 run: dev [a/t] | 1 run: dev [a], after tool-deploy | 1 run: dev [a], after both |
-| `onboarding/terraform/**` | — | 1 run: dev [every project] | — |
-| `templates/**` | — | — | 1 run: dev [every project] |
-| `tool-deploy/**` or `scripts/tool_smoke.py` | 1 run: dev [every tool] | — | — |
-| `README.md`, `scripts/agent_pipeline.py` | — | — | — (only `ci`) |
-| release tag `v1.2.0` | 1 run: dev, uat, prd [every tool] | 1 run: dev, uat, prd [every project] | 1 run: dev, uat, prd [every project] |
+| The merge changes | tool-deploy | use-case-onboarding | agent-deploy | skills-release |
+|---|---|---|---|---|
+| `projects/a/agents/x/instructions.md` | — | — | 1 run: dev [a] | — |
+| `projects/a/agents/**` and `projects/b/agents/**` | — | — | 1 run: dev [a, b] | — |
+| `projects/a/project.yaml` | — | 1 run: dev [a] | 1 run: dev [a], after onboarding | — |
+| `projects/a/project.yaml` and `projects/b/project.yaml` | — | 1 run: dev [a, b] | 1 run: dev [a, b], after onboarding | — |
+| `projects/a/tools/t/tool.yaml` | 1 run: dev [a/t] | — | — | — |
+| `projects/a/tools/t/**`, `projects/a/project.yaml` (`tools.use`) and `projects/a/agents/**` | 1 run: dev [a/t] | 1 run: dev [a], after tool-deploy | 1 run: dev [a], after both | — |
+| `onboarding/terraform/**` | — | 1 run: dev [every project] | — | — |
+| `templates/**` | — | — | 1 run: dev [every project] | — |
+| `tool-deploy/**` or `scripts/tool_smoke.py` | 1 run: dev [every tool] | — | — | — |
+| `README.md`, `scripts/agent_pipeline.py` | — | — | — (only `ci`) | — |
+| `projects/a/skills/s/**` or `projects/a/toolboxes/t.yaml` | — | — | — | 1 run: dev [a] |
+| `scripts/skills_pipeline.py` | — | — | — | 1 run: dev [every project with skills] |
+| release tag `v1.2.0` | 1 run: dev, uat, prd [every tool] | 1 run: dev, uat, prd [every project] | 1 run: dev, uat, prd [every project] | 1 run: dev, uat, prd [every project with skills] |
 
 `[...]` is the matrix of the dev stage; uat and prd have the same shape on a release tag, limited to projects that
 list them. A change to `project.yaml` re-onboards **and** re-releases the project's agents (agent-deploy also
@@ -79,6 +85,10 @@ commit's tool-deploy run, and agent-deploy waits for both (`scripts/wait_for_run
 the commit actually triggered, and stops if one of them failed, so a project's connections always exist before its
 agents are deployed and a tool is published before projects connect to it. Inside a pipeline the order is set by
 `needs` (dev ─► uat ─► prd), never by matrix order; the matrix only fans out over tools or projects of one stage.
+
+skills-release has no order with the others yet: no agent uses a toolbox through the pipeline today (see
+[What comes next](#what-comes-next-agents-on-toolboxes)). When agents use toolboxes, agent-deploy will wait for this
+commit's skills-release run as it waits for onboarding.
 
 **When a run stops, nothing has changed yet** if it stops in a plan: a model isn't registered or has no capacity left,
 a tool isn't published or isn't shared with the project, a shared fragment is missing on the gateway, names collide,
@@ -110,6 +120,8 @@ environments: [dev]                        # optional: e.g. a new project not re
   Every box of a stage must succeed before the next stage starts.
 - Approval is GitHub's environment protection: each job of uat and prd waits until a reviewer approves it in the
   run (Actions > the run > Review deployments).
+- skills-release asks for approval in the same environment, `agent-<env>-release`, before candidate skill versions
+  become the defaults (see [Skills (PromptOps)](#skills-promptops)).
 - agent-deploy also asks for approval **after evaluation, before the gateway changes**, in every stage: its `approve`
   job runs in `agent-<env>-release` (required reviewers) when a new agent version passed evaluation. Without a new
   version nothing is asked; see [Release approval](#release-approval-agent-deploy).
@@ -200,7 +212,7 @@ The pipeline identity (one per environment) needs:
 | Role | Scope | For |
 |---|---|---|
 | **Foundry Project Manager** (or Contributor) | the agent Foundry account | create the Foundry project and its connections (onboarding; temporary connection in tool tests) |
-| **Foundry User** | the agent Foundry account | agent versions, evaluation runs, the smoke-test agent (onboarding, tool tests, agents) |
+| **Foundry User** | the agent Foundry account | agent versions, evaluation runs, the smoke-test agent (onboarding, tool tests, agents); skill and toolbox versions, their defaults, the toolbox MCP endpoints (skills-release) |
 | **API Management Service Contributor** | the APIM instance | model, tool and agent APIs, named values, products, portal |
 | Role **`agents.all`** | the gateway's agent app (Entra) | smoke tests call every agent. Assigned once per environment by ai-gateway `scripts/setup_agents_app.py`. The pipeline has **no Entra rights**: agent roles are created by an owner of the agent app (`roles`, below) |
 | **Storage Blob Data Contributor** | the Terraform state container | onboarding and tool state |
@@ -221,6 +233,7 @@ rows (see the gateway repository's `gateway/test-setup/`).
 | Shared gateway policy | `gateway-policy-deployment`: policy fragments, global kill switch, Content Safety backend | — |
 | **Use-case onboarding** | — | `use-case-onboarding`: the use case's **Foundry project**, its model API, token budget, content safety settings and **connected models** |
 | **Agent deployment** | — | `agent-deploy`: agent versions, evaluation gate, gateway publishing, docs, smoke test |
+| **Skills (PromptOps)** | — | `skills-release`: each project's skills and toolboxes in its Foundry project |
 
 This repository reads what the gateway serves (the model registry, the shared fragments) from APIM, never from the
 gateway repository's files, and stops with a clear message if the gateway isn't ready.
@@ -241,17 +254,20 @@ gateway repository's files, and stops with a clear message if the gateway isn't 
 | `projects/<project>/agents/<agent>/tests.yaml` | smoke tests (`input`, `must_contain_any`) |
 | `projects/<project>/tools/<tool>/tool.yaml` | a tool the project owns (MCP server): backend, exposed tools and their impact, rate, `shared_with`; see [Tools](#tools-project-owned-mcp-servers) |
 | `projects/<project>/tools/<tool>/docs.md`, `tests.yaml` | the tool's page for agent builders; the owner's tests (`expect: called` and misuse tests `expect: refused`) |
+| `projects/<project>/skills/<skill>/` | a skill: `SKILL.md`, `references/`, `scripts/`, `assets/`, and its release tests `tests.yaml`; see [Skills (PromptOps)](#skills-promptops) |
+| `projects/<project>/toolboxes/<toolbox>.yaml` | a toolbox: the project skills it serves to agents |
 | `onboarding/terraform` | use-case onboarding stack (state `ai-gateway-model-access-<project>-<env>.tfstate`) |
 | `templates/` | the agent operation and project API policies: each agent's and project's own values, plus the shared fragments by name |
 | `scripts/agent_pipeline.py` | `validate`, `deploy`, `evaluate`, `release-plan`, `register`, `smoke` |
-| `scripts/set_release_reviewers.sh` | who approves agent releases in an environment (GitHub environment `agent-<env>-release`) |
+| `scripts/set_release_reviewers.sh` | who approves agent and skill releases in an environment (GitHub environment `agent-<env>-release`) |
+| `scripts/skills_pipeline.py` | skills-release: `validate`, `scan`, `test-scripts`, `candidate`, `promote`, `rollback`, `check` |
 | `scripts/eval_pipeline.py`, `.github/actions/evaluate` | the evaluation section for `schema: 2` agents: `gate` and `live` in agent-deploy, `report` in agent-eval |
 | `demo/agent-access-app/` | local web app demo: call agents with your gateway or Foundry token and compare ([README](demo/agent-access-app/README.md)) |
 | `postman/` | demo collection: calling agents with each access list, the refusals, an agent calling an agent ([postman/README.md](postman/README.md)) |
 | `scripts/model_smoke.py` | onboarding smoke test (`access`) |
 | `scripts/tool_smoke.py` | tool tests for `tool-deploy` (auth guard, owner's tests, misuse tests) |
 | `tool-deploy/terraform` | tool deployment stack (state `tool-<project>-<tool>-<env>.tfstate`) |
-| `.github/workflows/` | `tool-deploy.yml`, `use-case-onboarding.yml`, `agent-deploy.yml`, `ci.yml`, and the units `_tool`, `_project`, `_agents` |
+| `.github/workflows/` | `tool-deploy.yml`, `use-case-onboarding.yml`, `agent-deploy.yml`, `skills-release.yml`, `agent-eval.yml`, `ci.yml`, and the units `_tool`, `_project`, `_agents`, `_skills` |
 | `.github/actions/` | shared steps: `setup` (Python, Terraform, Azure sign-in), `tf-init` (state backend) |
 | `scripts/pipeline_plan.py`, `scripts/wait_for_runs.py` | what each pipeline deploys per environment; the order between the pipelines |
 | `scripts/platform_env.py`, `scripts/set_github_environment.sh` | the environment from GitHub variables; setting them |
@@ -644,6 +660,153 @@ the gateway passes MCP through as HTTP, which works with any MCP server and keep
 then the tool's folder; its gateway resources are then deleted with `terraform destroy` on its state
 (`tool-<project>-<tool>-<env>.tfstate`) by a platform engineer.
 
+## Skills (PromptOps)
+
+Prompts are kept in Git, versioned, reviewed, tested and released by a pipeline, like code. Three places hold them:
+
+| Where | What goes there | Versioning | Released by |
+|---|---|---|---|
+| **Agent instructions** (`agents/<agent>/instructions.md`) | the agent's role and the rules it must always follow (always in context) | part of each agent version; the gateway serves the approved one | agent-deploy |
+| **Skills** (`skills/<skill>/`) | reusable guidance shared by several agents: steps (`SKILL.md`), reference files (tables, policies, templates) and scripts | each change is a new skill version that never changes; consumers get the skill's **default version** | skills-release |
+| **Toolboxes** (`toolboxes/<toolbox>.yaml`) | the set of skills an agent connects to (tools later, see [What comes next](#what-comes-next-agents-on-toolboxes)) | each change is a new toolbox version; consumers get the toolbox's default version, and through it each skill's default | skills-release |
+
+A must-follow rule never lives only in a skill: the agent decides when to load a skill, so it may not. Skills are
+Foundry Skills (preview: every call carries `Foundry-Features: Skills=V1Preview`); toolboxes are Foundry Toolboxes.
+Both belong to the project's Foundry project.
+
+### A skill
+
+```
+projects/<project>/skills/<skill>/
+  SKILL.md            front matter, then the steps the agent follows
+  references/**       files the skill reads when a step needs them (tables, policies, templates)
+  scripts/**          code the agent runs (.py, .sh, .js, .ps1)
+  assets/**           other files (samples, templates)
+  tests.yaml          release tests (not uploaded)
+```
+
+`SKILL.md` starts with front matter:
+
+```markdown
+---
+name: expense-claim-check            # = the folder; lowercase letters, digits, single hyphens; at most 64
+description: Checks whether a specific expense claim is within the policy limits. Use when ...   # at most 1024
+---
+# Expense claim check
+1. Find the claim's category in `references/limits.md`.
+2. Run `scripts/check_claim.py --category <category> --amount <amount>` ...
+```
+
+The agent first sees only each skill's `name` and `description` (so the description says **when** to use it), loads
+`SKILL.md` when a request fits, and reads a reference file or runs a script only when `SKILL.md` points to it. So
+every file in `references/` and `scripts/` must be named in `SKILL.md` (`validate` checks this).
+
+`tests.yaml` (every skill needs at least one test):
+
+```yaml
+tests:                     # behaviour: the model answers with the skill as the candidate toolbox serves it
+  - input: "I stayed 2 nights in a hotel in Chiang Mai at 3,000 THB per night. Is that within policy?"
+    must_contain_any: ["2,500", "2500"]
+scripts:                   # offline, on the pipeline runner, in a copy of the skill's files, without network
+  - run: python scripts/check_claim.py --category hotel-domestic --amount 3000 --units 2
+    expect_contains: ['"within_policy": false', '"total_over": 1000.0']   # a string or a list
+  - run: python scripts/check_claim.py --category casino --amount 10
+    expect_exit: 2                                                         # default 0
+```
+
+Example: `projects/proj-default/skills/expense-claim-check/` (SKILL.md, `references/limits.md`,
+`scripts/check_claim.py`, `tests.yaml`) and the toolbox `projects/proj-default/toolboxes/expense-policy.yaml`.
+
+### A toolbox
+
+```yaml
+# projects/<project>/toolboxes/<toolbox>.yaml
+name: expense-policy                 # = the file name
+description: Expense policy skills for employee assistants.
+skills:                              # skills of this project; each is served at its default version
+  - expense-claim-check
+```
+
+The released toolbox version lists its skills **without a version**, so it serves each skill's default: a skill
+release or rollback reaches every agent on the toolbox at its next call, with no new toolbox version and no agent
+redeploy. A new toolbox version is created only when the toolbox itself changes (description, skill list). `tools:`
+is not supported yet: agents keep their tools in `agent.yaml`.
+
+### What the pipeline does
+
+```
+candidate ──────────────────────────────────────────► approve ───────────────► promote
+validate · security scan · script tests (offline)      a reviewer               candidate skill versions
+publish each changed skill as a new version            (agent-<env>-release)     become the defaults;
+  (not the default)                                    reads the release plan    new toolbox version only if
+candidate toolbox version, pinned to those versions                              the toolbox changed;
+check: what it serves = Git, file by file (SHA-256)                              candidate toolbox version
+behaviour tests through it (model via the gateway)                               removed; integrity check
+release plan in the job summary
+```
+
+| Case | What happens |
+|---|---|
+| Pull request | validate, security scan, script tests; no Azure (also in `ci`) |
+| A check, scan finding or test fails | the run stops before approval; consumers keep the current defaults; a published candidate version stays unused |
+| Candidates pass | `approve` waits; a reviewer opens the run, reads the release plan (per skill: default now, the new version, the files added, modified or removed, where it was tested; per toolbox: what changes) and approves (Review deployments) |
+| Rejected, or no answer in 30 days | nothing changes for consumers; the next run reuses the same candidate version if the files are the same |
+| Nothing differs from Foundry | no approval; nothing changes |
+| Rollback (manual run, action `rollback`, project, skill, version) | after approval, that version is the skill's default again: every agent on its toolboxes gets it at its next call. Revert the change in Git too, otherwise the next release publishes it again and the integrity check reports the difference |
+| Integrity check (daily, after every promote, manual run action `check`) | per toolbox, what its consumer endpoint serves equals Git file by file, and its skill list equals Git; per skill, the default version's files equal Git. Any difference fails the run |
+
+How each step is checked, and on what:
+
+| Step | Checks | Against |
+|---|---|---|
+| `validate` | layout (only `SKILL.md`, `tests.yaml`, `references/`, `scripts/`, `assets/`), front matter rules, files named in `SKILL.md`, script types, at most 1 MB per file and 5 MB per skill, tests present; toolboxes: name, description, skills of this project | the repository |
+| `scan` | secrets (private keys, cloud keys, tokens, assigned passwords and keys), personal data (email addresses outside example domains, card numbers), instruction overrides ("ignore previous instructions", "reveal your system prompt"); in `scripts/` also network calls and imports, process execution and `eval`, destructive commands | every uploaded file |
+| `test-scripts` | each `scripts:` test: exit code and output | a copy of the skill's uploaded files, no network (where the runner allows it) |
+| `candidate` | Foundry's copy of each skill equals Git (SHA-256 per file, as the candidate toolbox's MCP endpoint reports it); the `tests:` | the candidate toolbox version's own endpoint (`.../toolboxes/<t>/versions/<v>/mcp`), the project's first allowed model through its gateway connection |
+| `check` | what consumers get equals Git | the toolbox's consumer endpoint (`.../toolboxes/<t>/mcp`) and each skill's default version |
+
+A line the scan flags can be allowed by a reviewer with a comment on that line, `skills-scan: allow <rule>` (for
+example a sample email address that has to be real), which stays visible in the pull request.
+
+**Scripts.** A skill's scripts are code: review them as code. In the pipeline they run only in the script tests,
+offline. At run time they run where the agent runs them: a hosted agent in its own container (it downloads the skill
+or reads it through the toolbox), a prompt agent in Foundry's managed sandbox (the Copilot harness, preview). Scripts
+make no network calls (the scan stops them): anything a skill needs from outside goes through a tool, which goes
+through the gateway. In the sandbox, an egress policy (preview, an RAI policy's network control) can enforce this.
+
+**Behaviour tests.** The candidate toolbox serves the skill; the pipeline reads `SKILL.md` and its references
+through it, as an agent would, and asks the project's model each test input with them. This tests the skill's text
+and references, not a full agent: agents are tested with their skills by agent-deploy's evaluation once they use
+toolboxes (below).
+
+**Foundry behaviour the pipeline relies on** (checked in dev): a skill version holds every file at its relative path;
+a skill's and a toolbox's **first** version becomes the default at once, so a brand-new skill or toolbox exists in
+Foundry before approval, but nothing uses it until a toolbox that agents use lists it; a version's own toolbox
+endpoint serves exactly that version, so candidates are tested without changing anything for consumers; moving a
+skill's default changes what every toolbox that doesn't pin it serves, at once.
+
+### Add or change a skill
+
+1. Create or edit `projects/<project>/skills/<skill>/` (and list the skill in a toolbox). Run locally:
+   `python scripts/skills_pipeline.py validate <project>`, `scan <project>`, `test-scripts <project>`.
+2. Open a pull request: skills-release and `ci` run the offline checks; a reviewer reviews `SKILL.md`, the
+   references and, as code, the scripts.
+3. Merge: skills-release publishes and tests the candidates in dev and waits for approval with the release plan.
+4. Approve: the candidates become the defaults; the integrity check confirms Foundry serves exactly Git.
+
+### What comes next: agents on toolboxes
+
+No agent uses a toolbox through the pipeline yet; the skills are released and served, ready for that step:
+
+- `agent.yaml` lists the toolboxes an agent uses. A hosted agent gets the toolbox endpoint
+  (`TOOLBOX_ENDPOINT`, `{project endpoint}/toolboxes/<t>/mcp?api-version=v1`) and loads skills from it (Agent
+  Framework `FoundryToolbox`). A prompt agent gets the toolbox as an MCP tool; prompt agents that run skill scripts
+  use the Copilot harness (preview, chosen when the agent is created).
+- The agent's identity needs **Foundry User** on the project to call the toolbox endpoint (an Azure role assignment:
+  a script for an owner to run, not the pipeline).
+- When a skill is released, every agent whose toolboxes list it is evaluated again (agent-eval's report) and
+  agent-deploy waits for this commit's skills-release run.
+
 ## Call an agent through the gateway
 
 The gateway is **transparent**: send exactly the request you would send to Foundry, with
@@ -1025,4 +1188,10 @@ python scripts/agent_pipeline.py evaluate proj-default
 python scripts/agent_pipeline.py release-plan proj-default   # what register would switch to, with the scores
 python scripts/agent_pipeline.py register proj-default
 python scripts/agent_pipeline.py smoke    proj-default
+
+# skills (the first three offline)
+python scripts/skills_pipeline.py validate proj-default
+python scripts/skills_pipeline.py scan proj-default
+python scripts/skills_pipeline.py test-scripts proj-default
+python scripts/skills_pipeline.py check proj-default            # integrity: Foundry serves exactly what Git has
 ```

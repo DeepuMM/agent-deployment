@@ -1,0 +1,6 @@
+# Toolbox: the skills agents of this project use for expense policy questions. Each skill is served at its default
+# version, so a skill release or rollback reaches the agents without a new toolbox version.
+name: expense-policy
+description: Expense policy skills for employee assistants (claim checks against the policy limits).
+skills:
+  - expense-claim-check
