@@ -301,7 +301,7 @@ live:                                          # optional: score a sample of pro
   evaluators: [relevance, violence, on-topic-cited]
 ```
 
-`live` lists evaluators by name from `evaluators`. Production answers have no golden row, so only judges of the answer
+`live` is for prompt agents only: Foundry's evaluation rules don't support hosted agents ("Hosted, managed harness, and external agents are not supported"), and `validate` refuses `live` on a hosted agent. `live` lists evaluators by name from `evaluators`. Production answers have no golden row, so only judges of the answer
 alone qualify: `builtin`, `rubric`, and `prompt` evaluators whose prompt has no `{{ground_truth}}`. Code evaluators
 (they need `expected`) and custom ones (they run in the pipeline) can't be listed; `validate` checks all of this.
 

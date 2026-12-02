@@ -371,7 +371,7 @@ shows the expected and actual result per project.
 | Project | Foundry project | Connection | Agent API | Tokens per minute | Content safety |
 |---|---|---|---|---|---|
 | `models-demo` | `models-demo` (created by onboarding) | `platform-models` | `ai/models-demo` | 20,000 of `gpt-5.4-mini`'s 200,000 | platform defaults |
-| `proj-default` | `proj-default` (adopted: existed before onboarding) | `proj-default-models` | `ai/proj-default` | 60,000 (a hosted agent with skills uses ~5,000 tokens per question) | `violence: 2` |
+| `proj-default` | `proj-default` (adopted: existed before onboarding) | `proj-default-models` | `ai/proj-default` | 60,000 per minute, 2,000,000 per day (a hosted agent with skills uses ~5,000 tokens per question; judges share the budget) | `violence: 2` |
 
 Agents: `models-demo`: `demo-assistant` (prompt), `basic-code-agent` (hosted, code); `proj-default`:
 `expense-policy-agent`, `leave-policy-agent` (prompt), `expense-claim-agent` (hosted, skills from the toolbox
@@ -865,7 +865,7 @@ az role assignment create --assignee-object-id <agent identity> --assignee-princ
   --role "Foundry User" --scope /subscriptions/<sub>/resourceGroups/<rg>/providers/Microsoft.CognitiveServices/accounts/<account>/projects/<project>
 ```
 
-**Order and evaluation.** agent-deploy waits for this commit's skills-release run. A hosted agent is evaluated with
+**Order and evaluation.** Hosted agents have no `live` evaluation: Foundry's evaluation rules don't support them (`validate` refuses it). agent-deploy waits for this commit's skills-release run. A hosted agent is evaluated with
 whatever its toolbox serves at that moment; a skill release itself is gated by the skill's own tests and approval,
 and agent-eval's nightly report evaluates the served agents with the skills they then get.
 

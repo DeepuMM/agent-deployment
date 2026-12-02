@@ -745,6 +745,10 @@ def validate(names):
                 errors.append(f"{n}/{an}: evals_file with a Foundry evaluation is required")
             elif ev.get("schema") == 2:   # target eval schema: the evaluation section (scripts/eval_pipeline.py)
                 errors += validate_evals_v2(f"{n}/{an}", os.path.join(PROJECTS, n, "agents", a["folder"]), ev)
+                if a["kind"] == "hosted" and ev.get("live"):
+                    errors.append(f"{n}/{an}: live: Foundry's evaluation rules don't support hosted agents (\"Hosted, "
+                                  "managed harness, and external agents are not supported\"); remove live (the nightly "
+                                  "agent-eval report still evaluates the served version)")
             else:
                 if len(ev.get("dataset") or []) < 3:
                     errors.append(f"{n}/{an}: the evaluation dataset needs at least 3 queries")

@@ -30,7 +30,5 @@ gate:
 
 publish_custom_to_foundry: true                # latency's pass mark is below 1.0: keep a baseline for it
 
-live:                                          # production answers, no ground truth: judges of the answer alone
-  sampling_rate: 10                            # % of completed responses
-  max_hourly_runs: 20
-  evaluators: [relevance, violence, in-scope]
+# No live: Foundry's evaluation rules don't support hosted agents; agent-eval's nightly report evaluates the
+# served version instead.
