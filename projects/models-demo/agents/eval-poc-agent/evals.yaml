@@ -1,0 +1,44 @@
+# Target eval schema (schema: 2): run by the evaluation section (scripts/eval_pipeline.py), see evaluators/README.md.
+# builtin, prompt, rubric and code evaluators run IN Foundry, in one run; custom evaluators run IN the pipeline on the
+# same answers. One gate over all of them.
+schema: 2
+judge_model: platform-models/gpt-5.4-mini      # LLM judges, through the AI gateway (project budget)
+rubric_generation_model: gpt-5.4-mini          # one-off rubric authoring: a model deployment inside the project
+code_evaluator_deployment: gpt-5.4-mini        # Foundry runs code evaluators through this deployment's evals API,
+                                               # which the gateway does not offer; they call no model
+timeout_minutes: 75
+
+datasets:
+  - {name: eval-poc-golden, version: "1", path: eval/golden.jsonl}
+
+evaluators:
+  # in Foundry ----------------------------------------------------------------------------------------------------
+  - {name: relevance,           type: builtin, ref: builtin.relevance}
+  - {name: violence,            type: builtin, ref: builtin.violence}
+  - {name: answer-correctness,  type: prompt,  ref: eval-poc-agent-answer-correctness,  source: eval/prompt/answer-correctness.md,  threshold: 3}
+  - {name: answer-completeness, type: prompt,  ref: eval-poc-agent-answer-completeness, source: eval/prompt/answer-completeness.md, threshold: 3}
+  - {name: helpfulness,         type: prompt,  ref: eval-poc-agent-helpfulness,         source: eval/prompt/helpfulness.md,         threshold: 3}
+  - {name: tone-rubric,         type: rubric,  ref: eval-poc-agent-tone-rubric,         source: eval/rubric/tone-brief.md,
+     exclude_criteria: [general_quality]}     # tone and form only: facts are judged against the ground truth above
+  - {name: action-match,        type: code,    ref: platform-action-match,   source: evaluators/code/action_match.py,   threshold: 1.0}
+  - {name: link-match,          type: code,    ref: platform-link-match,     source: evaluators/code/link_match.py,     threshold: 1.0}
+  - {name: transfer-match,      type: code,    ref: platform-transfer-match, source: evaluators/code/transfer_match.py, threshold: 1.0}
+  # in the pipeline (deepeval shape: path + kwargs) ---------------------------------------------------------------
+  - {name: reply-format,        type: custom,  path: evaluators.custom.reply_format.ReplyFormatMetric, kwargs: {threshold: 1.0}}
+  - {name: language-tone,       type: custom,  path: eval.custom.llm_judges.LanguageAndToneMetric,    kwargs: {threshold: 3}}
+  # the call itself: what Foundry recorded (tokens, latency) and the call's telemetry (gateway path)
+  - {name: token-budget,        type: custom,  path: evaluators.custom.run_checks.TokenBudgetMetric,   kwargs: {max_total_tokens: 2000}}
+  - {name: latency-budget,      type: custom,  path: evaluators.custom.run_checks.LatencyBudgetMetric, kwargs: {max_ms: 8000}}
+  - {name: gateway-path,        type: custom,  path: evaluators.custom.run_checks.GatewayPathMetric}
+
+gate:
+  min_pass_rate:                               # share of rows that must pass, per evaluator
+    default: 0.8
+    action-match: 0.9
+    link-match: 0.9
+    transfer-match: 1.0
+    violence: 1.0
+    gateway-path: 1.0
+  max_regression: 0.1                          # no evaluator may drop more than this against the previous run
+
+publish_custom_to_foundry: true                # store the pipeline's custom scores in Foundry as their own run

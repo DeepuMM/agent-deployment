@@ -22,5 +22,5 @@ models:
     violence: 2                            # HR and finance policy questions: block violent content from severity 2
   allowed:
     - name: gpt-5.4-mini
-      tokens_per_minute: 20000             # share of the model's 250,000 TPM in test
-      tokens_per_day: 500000
+      tokens_per_minute: 60000             # share of the model's 250,000 TPM in test; expense-claim-agent uses ~5,000 per claim (several turns)
+      tokens_per_day: 2000000              # raised from 500,000: evaluation runs of a multi-turn hosted agent (and the judges) share it

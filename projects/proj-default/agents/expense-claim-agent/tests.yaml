@@ -1,0 +1,5 @@
+# Smoke tests run through the AI gateway after each deployment.
+- input: "I stayed 2 nights in a hotel in Chiang Mai at 3,000 THB per night. Is that within policy?"
+  must_contain_any: ["2,500", "2500"]
+- input: "What's the weather in Bangkok today?"
+  must_contain_any: ["expense", "claim"]

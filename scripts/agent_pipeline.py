@@ -9,6 +9,8 @@ One Foundry project = one APIM API (path from project.yaml); each agent in the p
   agent_pipeline.py validate [project ...]   offline checks of projects/<project>/ (no Azure access)
   agent_pipeline.py deploy   <project>       create a new Foundry version for each agent whose definition changed
   agent_pipeline.py evaluate <project>       Foundry evaluation of each new version; fails the run below the threshold
+  agent_pipeline.py release-plan <project>   what register would switch, with each new version's evaluation scores
+                                             (job summary); approval=true|false for the approval step
   agent_pipeline.py register <project>       named values (incl. pinned version), project API, policies, product,
                                              portal; lists the agent roles callers need
   agent_pipeline.py roles [project ...]      create the agent roles on the gateway's agent app (run by an owner of
@@ -117,7 +119,12 @@ PLATFORM_ENV = {
     "AI_GATEWAY_URL": "the AI gateway, https://<apim>.azure-api.net",
     "AI_GATEWAY_PROJECT_URL": "the project's agent API on the gateway, <AI_GATEWAY_URL>/<gateway.path>",
     "AI_GATEWAY_AGENTS_SCOPE": "token scope for calling other agents through the gateway, <agent app client ID>/.default",
+    "TOOLBOX_NAMES": "the agent's toolboxes (agent.yaml toolboxes), comma-separated",
+    "TOOLBOX_NAME": "with exactly one toolbox: its name (Agent Framework FoundryToolbox reads it)",
+    "TOOLBOX_ENDPOINT": "with exactly one toolbox: its MCP endpoint, <project endpoint>/toolboxes/<t>/mcp?api-version=v1 "
+                        "(the toolbox's default version, so each skill's default version)",
 }
+HARNESS = "microsoft_copilot_preview"     # prompt agents use skills only through the Copilot harness (preview)
 RESERVED_ENV = set(PLATFORM_ENV) | {"FOUNDRY_PROJECT_ENDPOINT"}
 ENV_LINE = re.compile(r"^\s*(?:export\s+)?([A-Za-z_][A-Za-z0-9_]*)\s*=\s*(.*?)\s*$")
 
@@ -170,7 +177,27 @@ def hosted_environment(a, p=None, environment=None):
             values["AI_GATEWAY_PROJECT_URL"] = f"https://{apim}.azure-api.net/{(p.get('gateway') or {}).get('path', '')}"
     if os.environ.get("AGENTS_APP_ID"):   # calling other agents whose access lists gateway: token for the agent app
         values["AI_GATEWAY_AGENTS_SCOPE"] = f"{os.environ['AGENTS_APP_ID']}/.default"
+    toolboxes = a.get("toolboxes") or []
+    if toolboxes:   # the agent's skills (and later tools) come from its toolboxes, released by skills-release
+        values["TOOLBOX_NAMES"] = ",".join(toolboxes)
+        if len(toolboxes) == 1 and p:
+            values["TOOLBOX_NAME"] = toolboxes[0]
+            values["TOOLBOX_ENDPOINT"] = toolbox_endpoint(p, toolboxes[0])
     return values
+
+
+def toolbox_endpoint(p, toolbox):
+    """A toolbox's MCP endpoint (consumer): serves the toolbox's default version, so each skill's default version."""
+    return f"{p['foundry_project_endpoint']}/toolboxes/{toolbox}/mcp?api-version=v1"
+
+
+def project_toolboxes(project):
+    """The project's toolboxes (projects/<p>/toolboxes/<t>.yaml, released by skills-release): name -> definition."""
+    out = {}
+    for f in sorted(glob.glob(os.path.join(PROJECTS, project, "toolboxes", "*.yaml"))):
+        t = yaml.safe_load(open(f, encoding="utf-8")) or {}
+        out[os.path.splitext(os.path.basename(f))[0]] = t
+    return out
 
 
 def load_agent(folder, p=None):
@@ -179,6 +206,7 @@ def load_agent(folder, p=None):
     a["env_files"] = env_files(folder)
     a["kind"] = a.get("kind", "prompt")
     a["access"] = a.get("access", ["gateway"])
+    a["toolboxes"] = a.get("toolboxes") or []
     # One word for each combination: gateway, foundry, or gateway+foundry (either token is accepted).
     a["access_mode"] = "+".join(x for x in ACCESS if x in (a["access"] if isinstance(a["access"], list) else []))
     a["instructions"] = read(folder, a["instructions_file"]) if a.get("instructions_file") else ""
@@ -202,6 +230,8 @@ def load_agent(folder, p=None):
         identity = {"model": a.get("model"), "instructions": a["instructions"], "description": a.get("description")}
         if a.get("tools"):   # only when set, so agents without tools keep their existing definition hash
             identity["tools"] = a["tools"]
+        if a["toolboxes"]:   # likewise; deploy adds the skill versions they resolve to (fixed per agent version)
+            identity.update(toolboxes=a["toolboxes"], harness=a.get("harness"))
     a["definition_sha256"] = hashlib.sha256(json.dumps(identity, sort_keys=True).encode()).hexdigest()
     return a
 
@@ -552,6 +582,110 @@ def validate_tools(n, p):
     return errors
 
 
+EVAL_TYPES = {"builtin", "prompt", "rubric", "code", "custom"}
+
+
+def validate_evals_v2(scope, folder, ev):
+    """evals.yaml with schema: 2 (evaluators/README.md). Paths under evaluators/ are the shared library at the
+    repository root, others are relative to the agent's folder."""
+    errors = []
+
+    def path(rel):
+        return os.path.join(ROOT, rel) if rel.startswith("evaluators/") else os.path.join(folder, rel)
+
+    if not ev.get("judge_model"):
+        errors.append(f"{scope}: evals judge_model is required")
+    rows, ids = 0, set()
+    for ds in ev.get("datasets") or []:
+        f = path(ds.get("path") or "")
+        if not ds.get("name") or not os.path.isfile(f):
+            errors.append(f"{scope}: dataset {ds.get('name')!r}: name and an existing path are required")
+            continue
+        for i, line in enumerate(open(f, encoding="utf-8"), 1):
+            if not line.strip():
+                continue
+            try:
+                row = json.loads(line)
+            except ValueError:
+                errors.append(f"{scope}: {ds['path']}:{i}: not a JSON object")
+                continue
+            if not all(isinstance(row.get(k), str) and row[k].strip() for k in ("id", "query", "ground_truth")):
+                errors.append(f"{scope}: {ds['path']}:{i}: id, query and ground_truth are required")
+            elif row["id"] in ids:
+                errors.append(f"{scope}: {ds['path']}:{i}: id {row['id']!r} is used twice")
+            ids.add(row.get("id"))
+            exp = row.get("expected")
+            if exp is not None and not isinstance(exp, dict):
+                errors.append(f"{scope}: {ds['path']}:{i}: expected must be an object")
+            rows += 1
+    if not ev.get("datasets") or rows < 3:
+        errors.append(f"{scope}: the evaluation datasets need at least 3 rows")
+    names = set()
+    for e in ev.get("evaluators") or []:
+        name, kind = e.get("name"), e.get("type")
+        if not name or name in names:
+            errors.append(f"{scope}: every evaluator needs a unique name ({name!r})")
+        names.add(name)
+        if kind not in EVAL_TYPES:
+            errors.append(f"{scope}: evaluator {name}: type must be one of {sorted(EVAL_TYPES)}")
+            continue
+        if kind == "custom":
+            mod = (e.get("path") or "").rsplit(".", 1)[0]
+            f = os.path.join(ROOT if mod.startswith("evaluators.") else folder, *mod.split(".")) + ".py"
+            if "." not in (e.get("path") or "") or not os.path.isfile(f):
+                errors.append(f"{scope}: evaluator {name}: path must name a class in an existing module ({f})")
+            continue
+        if not e.get("ref") or (kind == "builtin") != str(e["ref"]).startswith("builtin."):
+            errors.append(f"{scope}: evaluator {name}: ref is required (builtin.<name> for builtin evaluators only)")
+        if kind != "builtin" and e.get("ref"):   # the catalog name says who owns it (evaluators/README.md, Names)
+            shared, agent = str(e.get("source") or "").startswith("evaluators/"), os.path.basename(folder)
+            if shared and not e["ref"].startswith("platform-"):
+                errors.append(f"{scope}: evaluator {name}: a shared evaluator's ref starts with platform-")
+            if not shared and not e["ref"].startswith(f"{agent}-"):
+                errors.append(f"{scope}: evaluator {name}: the agent's own evaluator's ref starts with {agent}-")
+        if kind != "builtin" and not os.path.isfile(path(e.get("source") or "")):
+            errors.append(f"{scope}: evaluator {name}: source {e.get('source')!r} not found")
+        if e.get("exclude_criteria") is not None and (kind != "rubric" or not isinstance(e["exclude_criteria"], list)):
+            errors.append(f"{scope}: evaluator {name}: exclude_criteria is a list, for rubric evaluators only")
+        if kind == "rubric" and not ev.get("rubric_generation_model"):
+            errors.append(f"{scope}: evaluator {name}: rubric_generation_model is required for rubric evaluators")
+        if kind == "prompt" and e.get("source") and os.path.isfile(path(e["source"])):
+            text = open(path(e["source"]), encoding="utf-8").read()
+            if "{{response}}" not in text or '"result"' not in text:
+                errors.append(f"{scope}: evaluator {name}: a prompt needs {{{{response}}}} and the JSON output "
+                              '{"result": ..., "reason": ...}')
+    if not names:
+        errors.append(f"{scope}: at least one evaluator is required")
+    for key, val in ((ev.get("gate") or {}).get("min_pass_rate") or {}).items():
+        if key != "default" and key not in names:
+            errors.append(f"{scope}: gate.min_pass_rate.{key}: no evaluator with that name")
+        if not isinstance(val, (int, float)) or not 0 < float(val) <= 1:
+            errors.append(f"{scope}: gate.min_pass_rate.{key} must be in (0, 1]")
+    live = ev.get("live")
+    if live is not None:   # live evaluation of production answers (eval_pipeline.py live, after register)
+        by_name = {e.get("name"): e for e in ev.get("evaluators") or []}
+        if not isinstance(live, dict):
+            return errors + [f"{scope}: live must be a mapping (sampling_rate, max_hourly_runs, evaluators)"]
+        if not isinstance(live.get("sampling_rate"), int) or not 0 < live["sampling_rate"] <= 100:
+            errors.append(f"{scope}: live.sampling_rate is a whole percentage, 1 to 100")
+        if not isinstance(live.get("max_hourly_runs"), int) or live["max_hourly_runs"] < 1:
+            errors.append(f"{scope}: live.max_hourly_runs must be a positive integer")
+        if not live.get("evaluators") or not isinstance(live["evaluators"], list):
+            errors.append(f"{scope}: live.evaluators lists at least one evaluator name")
+        for n in live.get("evaluators") or []:
+            e = by_name.get(n)
+            if not e:
+                errors.append(f"{scope}: live.evaluators: no evaluator named {n!r}")
+            elif e.get("type") not in ("builtin", "prompt", "rubric"):
+                errors.append(f"{scope}: live evaluator {n}: only builtin, prompt and rubric evaluators score live "
+                              "answers (code evaluators need the golden row; custom ones run in the pipeline)")
+            elif e["type"] == "prompt" and os.path.isfile(path(e.get("source") or "")) \
+                    and "{{ground_truth}}" in open(path(e["source"]), encoding="utf-8").read():
+                errors.append(f"{scope}: live evaluator {n}: its prompt uses {{{{ground_truth}}}}, which live answers "
+                              "don't have")
+    return errors
+
+
 def validate(names):
     errors = []
     for n in names:
@@ -595,6 +729,7 @@ def validate(names):
                 errors.append(f"{n}/{an}: instructions are empty or too short")
             elif a["kind"] == "hosted":
                 errors += validate_hosted(f"{n}/{an}", a)
+            errors += validate_toolboxes(f"{n}/{an}", n, a)
             for e in a.get("env_files") or {}:
                 if a["kind"] != "hosted":
                     errors.append(f"{n}/{an}: env/{e}.env: environment files are for hosted agents (a prompt agent has "
@@ -608,6 +743,12 @@ def validate(names):
             ev = a.get("evals") or {}
             if not ev:
                 errors.append(f"{n}/{an}: evals_file with a Foundry evaluation is required")
+            elif ev.get("schema") == 2:   # target eval schema: the evaluation section (scripts/eval_pipeline.py)
+                errors += validate_evals_v2(f"{n}/{an}", os.path.join(PROJECTS, n, "agents", a["folder"]), ev)
+                if a["kind"] == "hosted" and ev.get("live"):
+                    errors.append(f"{n}/{an}: live: Foundry's evaluation rules don't support hosted agents (\"Hosted, "
+                                  "managed harness, and external agents are not supported\"); remove live (the nightly "
+                                  "agent-eval report still evaluates the served version)")
             else:
                 if len(ev.get("dataset") or []) < 3:
                     errors.append(f"{n}/{an}: the evaluation dataset needs at least 3 queries")
@@ -631,6 +772,46 @@ def validate(names):
     print(f"OK: {len(names)} project(s)")
 
 
+def validate_toolboxes(scope, project, a):
+    """agent.yaml toolboxes: toolboxes of the agent's project (projects/<p>/toolboxes/<t>.yaml). A hosted agent reads them
+    at run time (TOOLBOX_ENDPOINT); a prompt agent uses their skills only through the Copilot harness (harness:
+    microsoft_copilot_preview, chosen when the agent is created), with the skill versions fixed per agent version."""
+    errors, boxes = [], project_toolboxes(project)
+    if not isinstance(a["toolboxes"], list) or any(not isinstance(t, str) for t in a["toolboxes"]):
+        return [f"{scope}: toolboxes must be a list of toolbox names"]
+    for t in a["toolboxes"]:
+        if t not in boxes:
+            errors.append(f"{scope}: toolbox {t} is not in projects/{project}/toolboxes/ (released by skills-release)")
+    if a.get("harness") not in (None, HARNESS):
+        errors.append(f"{scope}: harness must be {HARNESS} (or left out)")
+    if a.get("harness") and a["kind"] != "prompt":
+        errors.append(f"{scope}: harness is for prompt agents (a hosted agent runs its own code)")
+    if a["toolboxes"] and a["kind"] == "prompt" and a.get("harness") != HARNESS:
+        errors.append(f"{scope}: a prompt agent uses toolbox skills only through the Copilot harness: set harness: "
+                      f"{HARNESS} (preview; Foundry must have it enabled for the subscription, and it can be chosen "
+                      "only when the agent is created)")
+    return errors
+
+
+def prompt_skills(p, project, a):
+    """A prompt agent's skills: every skill its toolboxes list (Git), at the skill's current default version in Foundry.
+    Fixed in the agent version (Foundry stores the resolved version), so a new default reaches the agent through a new
+    agent version: evaluated, approved, then served."""
+    import requests as rq
+    boxes, out = project_toolboxes(p["folder"]), []
+    token = cred.get_token("https://ai.azure.com/.default").token
+    for t in a["toolboxes"]:
+        for s in boxes[t].get("skills") or []:
+            r = rq.get(f"{p['foundry_project_endpoint']}/skills/{s}", params={"api-version": "v1"}, timeout=60,
+                       headers={"Authorization": f"Bearer {token}", "Foundry-Features": "Skills=V1Preview"})
+            if r.status_code != 200:
+                sys.exit(f"{a['name']}: skill {s} (toolbox {t}) is not in Foundry yet: run skills-release first "
+                         f"({r.status_code})")
+            if s not in [x["name"] for x in out]:
+                out.append({"name": s, "version": str(r.json()["default_version"])})
+    return out
+
+
 # ----------------------------------------------------------------------------- Foundry
 def deploy(name):
     from azure.ai.projects import AIProjectClient
@@ -642,6 +823,9 @@ def deploy(name):
     registry = {k: tool_registry(k) for k in sorted(used)}
     state = {}
     for a in p["agents"]:
+        if a["kind"] == "prompt" and a["toolboxes"]:   # the skill versions are part of what is evaluated and approved
+            a["skills"] = prompt_skills(p, name, a)
+            a["definition_sha256"] = hashlib.sha256((a["definition_sha256"] + json.dumps(a["skills"])).encode()).hexdigest()
         served = served_version(a["name"])
         try:
             versions = list(project.agents.list_versions(a["name"]))
@@ -662,10 +846,47 @@ def deploy(name):
             v = project.agents.create_version(
                 agent_name=a["name"], description=a["description"],
                 definition=PromptAgentDefinition(model=a["model"], instructions=a["instructions"],
-                                                 tools=mcp_tools(p, a, registry) or None), metadata=metadata)
+                                                 tools=mcp_tools(p, a, registry) or None) if not a["toolboxes"] else
+                # toolbox skills: the Copilot harness and the resolved skill versions (raw mapping: preview fields)
+                PromptAgentDefinition({"kind": "prompt", "model": a["model"], "instructions": a["instructions"],
+                                       "tools": mcp_tools(p, a, registry) or [], "harness": {"type": a["harness"]},
+                                       "skills": a["skills"]}), metadata=metadata)
         summary(f"**{a['name']}**: deployed Foundry agent version {v.version} (not live until it passes evaluation)")
         state[a["name"]] = {"version": str(v.version), "new": True}
     save_state(name, "versions", state)
+    toolbox_access(p, project)
+
+
+FOUNDRY_USER = "53ca6127-db72-4b80-b1b0-d745d6d5456d"   # built-in role Foundry User (formerly Azure AI User)
+
+
+def toolbox_access(p, project):
+    """An agent that uses toolboxes calls the toolbox endpoint with its own Entra agent identity, which needs Foundry
+    User on the Foundry project. Role assignments are made by an owner, not the pipeline: stop here with the command."""
+    scope = (f"/subscriptions/{env('FOUNDRY_SUBSCRIPTION_ID')}/resourceGroups/{env('FOUNDRY_RESOURCE_GROUP')}/providers/"
+             f"Microsoft.CognitiveServices/accounts/{env('FOUNDRY_ACCOUNT')}/projects/{foundry_project(p)}")
+    missing = []
+    for a in [x for x in p["agents"] if x["toolboxes"]]:
+        principal = ((project.agents.get(agent_name=a["name"]).as_dict().get("instance_identity") or {})
+                     .get("principal_id"))
+        if not principal:
+            missing.append(f"# {a['name']}: no agent identity yet (Foundry creates it with the agent)")
+            continue
+        token = cred.get_token("https://management.azure.com/.default").token
+        r = requests.get(f"https://management.azure.com{scope}/providers/Microsoft.Authorization/roleAssignments",
+                         params={"api-version": "2022-04-01", "$filter": f"assignedTo('{principal}')"},
+                         headers={"Authorization": f"Bearer {token}"}, timeout=60)
+        roles = [x["properties"]["roleDefinitionId"].rsplit("/", 1)[-1] for x in r.json().get("value", [])] if r.ok else []
+        if FOUNDRY_USER in roles:
+            print(f"{a['name']}: agent identity {principal} holds Foundry User on the project (toolboxes)")
+        else:
+            missing.append(f"az role assignment create --assignee-object-id {principal} --assignee-principal-type "
+                           f"ServicePrincipal --role \"Foundry User\" --scope {scope}   # {a['name']}")
+    if missing:
+        summary("**Toolbox access missing.** These agents read their toolboxes with their own identity, which needs "
+                "Foundry User on the Foundry project. An owner runs (the pipeline makes no role assignments), then "
+                "re-runs this job:\n\n```bash\n" + "\n".join(missing) + "\n```")
+        sys.exit("Toolbox access missing for: " + ", ".join(m.rsplit("# ", 1)[-1] for m in missing))
 
 
 def foundry_request(p, method, path, body=None, content_type="application/json"):
@@ -855,6 +1076,9 @@ def evaluate(name):
         v = versions[a["name"]]
         if not v["new"]:
             print(f"{a['name']}: version {v['version']} already approved, evaluation not needed")
+            continue
+        if (a["evals"] or {}).get("schema") == 2:   # the evaluation section's step (scripts/eval_pipeline.py gate)
+            print(f"{a['name']}: target eval schema, evaluated by the evaluation section")
             continue
         ok, scores, report = run_gate(oai, a, v["version"])
         results[a["name"]] = {"version": v["version"], "passed": ok, "scores": scores, "report": report}
@@ -1104,6 +1328,36 @@ def remind_agent_roles(name):
                 + ", ".join(f"{a} → `{t}`" for a, t in uses) + ".")
 
 
+def release_plan(name):
+    """Before register: per agent, the version the gateway serves now, the version register would switch it to and that
+    version's evaluation scores, in the job summary (what the approver looks at). approval=true when register would
+    switch at least one agent to a new version; otherwise nothing changes for callers and no approval is asked."""
+    p = load_project(name)
+    versions = load_state(name, "versions") or sys.exit("Run deploy first: no versions recorded for this run")
+    evals = load_state(name, "evals") or {}
+    rows, switch = [], []
+    for a in p["agents"]:
+        v, served = versions[a["name"]], served_version(a["name"])
+        if not v["new"]:
+            rows.append(f"| {a['name']} | v{served or '–'} | no change | | |")
+            continue
+        e = evals.get(a["name"]) or {}
+        scores = ", ".join(f"{k} {r:.0%}" for k, r in sorted((e.get("scores") or {}).items()))
+        report = f"[Foundry report]({e['report']})" if e.get("report") else ""
+        rows.append(f"| {a['name']} | v{served or '– (first release)'} | **v{v['version']}** | "
+                    f"{'passed' if e.get('passed') else '**not passed**'}: {scores or 'no scores'} | {report} |")
+        switch.append(f"{a['name']} v{v['version']}")
+    summary(f"### Release on the gateway: project `{name}`\n\n"
+            + (f"Waiting for approval to switch the gateway to {', '.join(switch)}. The evaluation tables above have "
+               "the detail per evaluator and the failing rows; approve or reject on the run page (Review deployments)."
+               if switch else "No new agent version: the gateway keeps serving the same versions, no approval needed.")
+            + "\n\n| Agent | Gateway serves | Switch to | Evaluation (pass rate per evaluator) | Report |\n"
+            "|---|---|---|---|---|\n" + "\n".join(rows))
+    if os.environ.get("GITHUB_OUTPUT"):
+        with open(os.environ["GITHUB_OUTPUT"], "a") as fh:
+            fh.write(f"approval={'true' if switch else 'false'}\n")
+
+
 def register(name):
     p = load_project(name)
     g = p["gateway"]
@@ -1251,7 +1505,8 @@ if __name__ == "__main__":
             run_gate(client, agent, ver)
     elif cmd == "roles":   # roles [project ...]: by an owner of the agent app
         sync_agent_roles(args or sorted(os.path.basename(os.path.dirname(x)) for x in glob.glob(os.path.join(PROJECTS, "*", "project.yaml"))))
-    elif cmd in ("deploy", "evaluate", "register", "smoke"):
-        {"deploy": deploy, "evaluate": evaluate, "register": register, "smoke": smoke}[cmd](args[0])
+    elif cmd in ("deploy", "evaluate", "release-plan", "register", "smoke"):
+        {"deploy": deploy, "evaluate": evaluate, "release-plan": release_plan, "register": register,
+         "smoke": smoke}[cmd](args[0])
     else:
         sys.exit(__doc__)

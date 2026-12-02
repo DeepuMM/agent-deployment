@@ -1,0 +1,33 @@
+# Hosted (code) agent whose skills come from a Foundry toolbox, published as an operation of its project's API on the
+# AI gateway:
+#   POST https://<apim>.azure-api.net/<project path>/expense-claim-agent/responses
+# Built like basic-code-agent (Microsoft Agent Framework, Foundry hosting). Its must-follow rules are in its code
+# (src/main.py); the claim procedure, the limits table and the checking script are the skill expense-claim-check,
+# served by the toolbox expense-policy (projects/proj-default/skills/, toolboxes/, released by skills-release).
+name: expense-claim-agent
+kind: hosted
+display_name: Expense claim checker
+description: Checks whether an employee's expense or travel claim is within the expense policy limits, using the expense-claim-check skill and its script.
+owner: finance-platform-team
+model: proj-default-models/gpt-5.4-mini    # the code gets it as AZURE_AI_MODEL_DEPLOYMENT_NAME: models only via the gateway
+access: [gateway]                          # the agent app role decides (agent.proj-default.expense-claim-agent)
+toolboxes: [expense-policy]                # the pipeline sets TOOLBOX_ENDPOINT; the agent loads the toolbox's skills
+
+container:                                 # the pipeline builds src/Dockerfile in the environment's container registry
+  source_dir: src
+  dockerfile: Dockerfile
+cpu: "0.5"
+memory: 1Gi
+protocols:
+  - protocol: responses
+    version: 2.0.0
+environment:                               # non-secret settings only (validated)
+  PYTHONNOUSERSITE: "1"
+
+gateway:
+  rate_limit_per_minute: 30
+  quota_per_day: 1000
+
+docs_file: docs.md
+tests_file: tests.yaml
+evals_file: evals.yaml

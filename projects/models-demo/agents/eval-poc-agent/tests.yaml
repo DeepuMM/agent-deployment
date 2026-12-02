@@ -1,0 +1,2 @@
+- input: "I lost my card this morning."
+  must_contain_any: ['"action"']
