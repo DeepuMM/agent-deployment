@@ -50,8 +50,8 @@ Foundry (one run), `custom` runs in the pipeline on the same answers.
 evaluator in the Foundry project's evaluator catalog under its `ref`, as a new version only when the file changed.
 A shared evaluator is one catalog entry per Foundry project: every agent of that project that lists
 `platform-action-match` uses the same entry, and another project gets its own copy the first time one of its agents
-lists it. Custom evaluators are not registered (they run in the pipeline); their scores are stored in Foundry as a
-run of their own (`publish_custom_to_foundry`).
+lists it. Custom evaluators are not registered (they run in the pipeline); with `publish_custom_to_foundry` their
+scores are also stored in Foundry as a run of their own (section 2).
 
 **Names.** `ref` is the evaluator's name in the catalog, so it shows who owns it: `platform-<name>` for a shared
 evaluator, `<agent>-<name>` for an agent's own (`validate` checks both). Two different files must never share a
@@ -293,7 +293,7 @@ gate:
     violence: 1.0
   max_regression: 0.1                          # no evaluator may drop more than this against the previous run
 
-publish_custom_to_foundry: true                # store the pipeline's custom scores in Foundry as their own run
+publish_custom_to_foundry: true                # optional (default false): custom scores also stored in Foundry (below)
 
 live:                                          # optional: score a sample of production answers (section 5)
   sampling_rate: 15                            # % of the agent's completed responses
@@ -304,6 +304,21 @@ live:                                          # optional: score a sample of pro
 `live` lists evaluators by name from `evaluators`. Production answers have no golden row, so only judges of the answer
 alone qualify: `builtin`, `rubric`, and `prompt` evaluators whose prompt has no `{{ground_truth}}`. Code evaluators
 (they need `expected`) and custom ones (they run in the pipeline) can't be listed; `validate` checks all of this.
+
+`publish_custom_to_foundry` matters only for an agent with `custom` evaluators. Those run in the pipeline, so Foundry
+has no record of them unless the pipeline sends one. With `true`, after each evaluation the pipeline creates a run of
+the Foundry evaluation "`<agent>` custom evaluators (pipeline)". Each row carries the pipeline's scores, and a
+passthrough code evaluator (`pipeline-score-<name>`, one per custom evaluator) only reads that score back. Foundry
+stores and shows the scores; it computes nothing. That run gives you two things:
+
+| | `true` | `false` (default) |
+|---|---|---|
+| Where custom scores appear | the GitHub job summary, the results artifact, and Foundry (Evaluations, next to the agent's run; linked from the summary) | the GitHub job summary and the results artifact only |
+| `max_regression` for custom evaluators | checked: the baseline is the previous run of that Foundry evaluation | not checked (no baseline); only `min_pass_rate` applies |
+
+Set it to `true` when a custom evaluator's `min_pass_rate` is below 1.0 (a drop could otherwise pass unnoticed), or when
+people review results in Foundry. With a pass rate of 1.0 every failing row already fails the gate, so `false` loses
+nothing there (docs-assistant's `gateway-path`). Cost: one extra Foundry run per evaluation, with no model calls.
 
 Fields of an evaluator entry:
 
@@ -384,9 +399,9 @@ environment from `scripts/requirements-eval.txt`), used by two pipelines:
 
 | Pipeline | Mode | When | Evaluates | Effect |
 |---|---|---|---|---|
-| `agent-deploy` (`_agents.yml`, step after deploy) | `gate` | an agent's definition changed | the new version deploy just created | `register` switches the gateway only to versions that passed; otherwise the previous version stays live |
+| `agent-deploy` (`_agents.yml`, step after deploy) | `gate` | an agent's definition changed | the new version deploy just created | a version that failed stops the run, and the previous version stays live. Versions that passed wait for a person's approval (below); then `register` switches the gateway to them |
 | `agent-eval` | `report` | nightly; a change to `evaluators/`, `eval/` or `evals.yaml`; by hand | the version the gateway serves | none; a failing evaluator fails the run |
-| `agent-deploy` (`_agents.yml`, step after `register`) | `live` | every release of the project | production answers of the agent, any version | sets the Foundry rule `<agent>-live` from `live`; an agent without `live` has its rule switched off |
+| `agent-deploy` (`_agents.yml`, release job, after `register`) | `live` | every release of the project | production answers of the agent, any version | sets the Foundry rule `<agent>-live` from `live`; an agent without `live` has its rule switched off |
 
 Per agent version:
 
@@ -402,8 +417,17 @@ Per agent version:
                          (eval-results-<project>-<env>-<mode>), custom scores stored in Foundry as their own run
 ```
 
-Both pipelines share a concurrency group per project and environment, so an evaluation never runs while that project is
-being released.
+Approval before the gateway changes: `_agents.yml` has three jobs, `agents` (validate, deploy, evaluate, release plan)
+─► `approve` ─► `release` (register, live rules, smoke tests). The release plan, at the end of the `agents` job's
+summary, lists per agent the version the gateway serves now, the version it would switch to, and that version's pass
+rate per evaluator, with the Foundry report. The evaluation tables above it show the detail and the failing rows.
+`approve` runs in the GitHub environment `agent-<env>-release`, which has required reviewers: the run waits until
+someone clicks Review deployments and approves (or rejects: then nothing changes on the gateway). When no agent
+has a new version, `approve` is skipped and `release` runs at once. Every case, and how to set the reviewers
+(`scripts/set_release_reviewers.sh`): [Release approval](../README.md#release-approval-agent-deploy).
+
+Both pipelines share a concurrency group per project and environment (the `agents` job), so an evaluation never runs
+while that project is being deployed and evaluated.
 
 Live evaluation: the rule `<agent>-live` fires on every completed response of the agent, whichever version answered, and
 Foundry scores `sampling_rate` % of them (at most `max_hourly_runs` an hour) with the `live` evaluators, through the

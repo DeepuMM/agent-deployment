@@ -17,7 +17,7 @@ Azure with GitHub OIDC (no secrets).
 |---|---|---|---|---|
 | **tool-deploy** | each changed project-owned tool on the gateway (API `tools/<project>/<tool>/mcp`, access per calling agent (role `tool.<project>.<tool>`), `shared_with`, kill switch, registry entry), then the tool tests: another identity refused, the owner's tests and misuse tests. See [Tools](#tools-project-owned-mcp-servers) | `_tool.yml` | `model-<env>` | `tool-<project>-<tool>-<env>.tfstate` |
 | **use-case-onboarding** | each project whose `project.yaml` changed: the Foundry project, its model API (limits, content safety), its allocation, the AI Gateway connection, a connection per tool in `tools.use`; then a temporary agent answers through each model, another identity is refused, and the Developer Portal is published | `_project.yml` | `model-<env>` | `ai-gateway-model-access-<project>-<env>.tfstate` |
-| **agent-deploy** | each project with agent changes: validate; new Foundry versions for changed agents (hosted: image built in the environment's registry); **evaluation gate** (every evaluator at `min_pass_rate`, else the gateway keeps the previous version); register the agent API `ai/<project>` pinned to the evaluated versions, kill switches, product (and lists the agent roles callers need); Developer Portal; smoke tests through the gateway with each agent's access checks (and the wrong credentials refused) | `_agents.yml` | `agent-<env>` | none (APIM and Foundry are the record) |
+| **agent-deploy** | each project with agent changes: validate; new Foundry versions for changed agents (hosted: image built in the environment's registry); **evaluation gate** (every evaluator at `min_pass_rate`, else the gateway keeps the previous version); **approval** of the new versions with their scores (environment `agent-<env>-release`); register the agent API `ai/<project>` pinned to the evaluated versions, kill switches, product (and lists the agent roles callers need); Developer Portal; smoke tests through the gateway with each agent's access checks (and the wrong credentials refused) | `_agents.yml` | `agent-<env>`, `agent-<env>-release` (approval) | none (APIM and Foundry are the record) |
 | `ci` | checks on every pull request and merge, no Azure: every definition valid, hosted agents compile, Terraform plan tests | — | — | — |
 
 Every pipeline has the same shape: `plan ─► (wait ─►) dev ─► uat ─► prd`, one box per tool or project in each stage.
@@ -83,7 +83,8 @@ agents are deployed and a tool is published before projects connect to it. Insid
 **When a run stops, nothing has changed yet** if it stops in a plan: a model isn't registered or has no capacity left,
 a tool isn't published or isn't shared with the project, a shared fragment is missing on the gateway, names collide,
 content safety is looser than the platform, or a definition is invalid. Later failures (Azure refuses a change, an
-evaluation or a test fails) leave the previous agent versions served.
+evaluation or a test fails) leave the previous agent versions served. So does a rejected release approval: the new
+versions stay in Foundry, unserved, and the next run asks again for any that still differ from what the gateway serves.
 
 ### Stages and promotion
 
@@ -100,20 +101,70 @@ environments: [dev]                        # optional: e.g. a new project not re
 
 | Stage | Runs on | Approval | GitHub environments |
 |---|---|---|---|
-| **dev** | every merge to `main`, manual runs, release tags | none | `model-dev`, `agent-dev` |
-| **uat** | release tags `v*`, after the pipeline's dev stage for that commit succeeded | required reviewers | `model-uat`, `agent-uat` |
-| **prd** | release tags `v*`, after uat succeeded | required reviewers | `model-prd`, `agent-prd` |
+| **dev** | every merge to `main`, manual runs, release tags | agent-deploy: before the gateway switches to a new agent version | `model-dev`, `agent-dev`, `agent-dev-release` |
+| **uat** | release tags `v*`, after the pipeline's dev stage for that commit succeeded | required reviewers; agent releases also `agent-uat-release` | `model-uat`, `agent-uat`, `agent-uat-release` |
+| **prd** | release tags `v*`, after uat succeeded | required reviewers; agent releases also `agent-prd-release` | `model-prd`, `agent-prd`, `agent-prd-release` |
 
 - A tag promotes **exactly the tagged commit**: each pipeline runs dev, then uat after approval, then prd after
   approval, and the pipelines keep their order (agent-deploy waits for onboarding, which waits for tool-deploy).
   Every box of a stage must succeed before the next stage starts.
 - Approval is GitHub's environment protection: each job of uat and prd waits until a reviewer approves it in the
   run (Actions > the run > Review deployments).
+- agent-deploy also asks for approval **after evaluation, before the gateway changes**, in every stage: its `approve`
+  job runs in `agent-<env>-release` (required reviewers) when a new agent version passed evaluation. Without a new
+  version nothing is asked; see [Release approval](#release-approval-agent-deploy).
+- In uat and prd, `agent-uat` and `agent-prd` also have required reviewers, and agent-deploy's `agents` and `release`
+  jobs both run in them, so a release there is asked three times. When uat and prd go live, remove the reviewers of
+  `agent-<env>` and keep only `agent-<env>-release` (the approval that comes with the scores).
 - Each environment has its own gateway, registry, kill switches, Foundry account and Terraform state, so a stage
   can't affect another. Agents are evaluated again in each environment (Foundry versions belong to an account), and
   tools are published in an environment before projects there connect to them.
 - **Today** `PLATFORM_ENVIRONMENTS` is `dev`. uat and prd exist as GitHub environments (with approval), with the same
   coordinates as dev until their own resources exist; add them to the variable once they do.
+
+### Release approval (agent-deploy)
+
+`_agents.yml` releases one project in one environment in three jobs:
+
+```
+agents ─────────────────────────► approve ────────────────► release
+validate, deploy (new Foundry      waits for a reviewer        register (the project API pinned to the approved
+versions), evaluation gate,        (GitHub environment          versions, kill switches, product, Developer Portal),
+release plan                       agent-<env>-release)         live evaluation rules, smoke tests through the gateway
+```
+
+| Case | What happens |
+|---|---|
+| A new version fails evaluation | the `agents` job fails; no approval is asked; the gateway keeps the previous version |
+| New versions pass evaluation | `approve` waits. A reviewer opens the run (Actions > the run > **Review deployments**), reads the release plan and approves: `release` switches the gateway |
+| The reviewer rejects (or nobody answers in 30 days) | `release` doesn't run; the gateway keeps the previous versions; the new versions stay in Foundry, unserved |
+| No agent has a new version | `approve` is skipped; `release` runs at once (the API, portal and smoke tests are refreshed with the versions already live) |
+| Pull request (`plan_only`) | `agents` validates only; `approve` and `release` don't run |
+
+**What the reviewer sees.** The `agents` job's summary (on the run page) ends with the **release plan** (`agent_pipeline.py
+release-plan`): per agent, the version the gateway serves now, the version it would switch to, that version's pass
+rate per evaluator and its Foundry report. Above it are the evaluation tables: each evaluator's pass rate, the pass
+mark, the baseline (previous run) and result, and the rows that failed. The per-row results are the run's artifact
+`eval-results-<project>-<env>-gate`.
+
+**What the release switches to.** Exactly the versions that were evaluated: the `agents` job hands its state
+(`.pipeline/<project>-versions.json`, `-evals.json`) to `release` as the artifact `release-state-<project>-<env>`, and
+`register` refuses a new version without a passing evaluation from the same run.
+
+**Set up per environment** (repository admin; before the first run there, otherwise GitHub creates the environment
+without reviewers and releases go through unapproved):
+
+```bash
+scripts/set_release_reviewers.sh dev <github user> [<org>/<team> ...]
+```
+
+`agent-<env>-release` holds no variables and no federated credential: the `approve` job doesn't sign in to Azure.
+Any one reviewer approves; the person who started the run may approve it.
+
+**Things to know.** agent-deploy releases one project at a time, so while one project waits for approval the next
+project of that stage waits too. The `release` job has its own concurrency group (`agents-release-<project>-<env>`),
+so a later run can deploy and evaluate while an earlier one waits for approval; each releases the versions it
+evaluated, and a later approval wins.
 
 ### Environment settings: GitHub variables
 
@@ -192,7 +243,8 @@ gateway repository's files, and stops with a clear message if the gateway isn't 
 | `projects/<project>/tools/<tool>/docs.md`, `tests.yaml` | the tool's page for agent builders; the owner's tests (`expect: called` and misuse tests `expect: refused`) |
 | `onboarding/terraform` | use-case onboarding stack (state `ai-gateway-model-access-<project>-<env>.tfstate`) |
 | `templates/` | the agent operation and project API policies: each agent's and project's own values, plus the shared fragments by name |
-| `scripts/agent_pipeline.py` | `validate`, `deploy`, `evaluate`, `register`, `smoke` |
+| `scripts/agent_pipeline.py` | `validate`, `deploy`, `evaluate`, `release-plan`, `register`, `smoke` |
+| `scripts/set_release_reviewers.sh` | who approves agent releases in an environment (GitHub environment `agent-<env>-release`) |
 | `scripts/eval_pipeline.py`, `.github/actions/evaluate` | the evaluation section for `schema: 2` agents: `gate` and `live` in agent-deploy, `report` in agent-eval |
 | `demo/agent-access-app/` | local web app demo: call agents with your gateway or Foundry token and compare ([README](demo/agent-access-app/README.md)) |
 | `postman/` | demo collection: calling agents with each access list, the refusals, an agent calling an agent ([postman/README.md](postman/README.md)) |
@@ -356,8 +408,8 @@ registry per environment serves every hosted agent of every project in it.
    on the runner) and pushes the image.
 3. Creates the agent version from the image (`container_configuration.image`) and records the image in the version's
    metadata, so every version names its exact image.
-4. Waits until Foundry has started it, then the evaluation gate, the gateway switch and the smoke tests, as for every
-   agent. The previous version keeps serving until the new one passes.
+4. Waits until Foundry has started it, then the evaluation gate, the release approval, the gateway switch and the
+   smoke tests, as for every agent. The previous version keeps serving until the new one passes and is approved.
 
 **The agent's files** (see `projects/models-demo/agents/basic-code-agent/`):
 
@@ -761,9 +813,11 @@ deploys its agents, in that order, with no workflow to add:
 use-case-onboarding (project.yaml is new)          agent-deploy (waits for this commit's onboarding run)
   dev / onboard <project>                           dev / release agents <project>
     · Foundry project in the environment's            · a Foundry version per agent
-      agent account                                   · evaluation gate
-    · model API models/<project> (limits,             · agent API ai/<project> on the gateway
-      content safety)                                 · Developer Portal, smoke tests
+      agent account                                   · evaluation gate, release plan (scores)
+    · model API models/<project> (limits,             · approval (agent-<env>-release)
+      content safety)                                 · agent API ai/<project> on the gateway
+                                                      · live evaluation rules
+                                                      · Developer Portal, smoke tests
     · allocation model-limit-<project>-<model>
     · AI Gateway connection <models.connection>
     · smoke test: an agent answers via each model
@@ -891,7 +945,7 @@ account), so another repository works the same way, but **it needs its own pipel
 | Set up in the other repository | How |
 |---|---|
 | The pipelines | copy `.github/` (workflows `tool-deploy`, `use-case-onboarding`, `agent-deploy`, `ci`, the units `_tool`, `_project`, `_agents`, the actions), `scripts/`, `onboarding/`, `tool-deploy/` and `templates/` from this repository; its projects go under `projects/` (use-case template above). Keep the copy in step with this repository's releases |
-| GitHub environments | `model-dev`, `agent-dev` (and `-uat`, `-prd`, each with required reviewers): `scripts/set_github_environment.sh <env> KEY=VALUE ...` with the **same** platform coordinates as here ([variables](#environment-settings-github-variables)) |
+| GitHub environments | `model-dev`, `agent-dev` (and `-uat`, `-prd`, each with required reviewers), and `agent-<env>-release` per environment for the release approval (`scripts/set_release_reviewers.sh`): `scripts/set_github_environment.sh <env> KEY=VALUE ...` with the **same** platform coordinates as here ([variables](#environment-settings-github-variables)) |
 | Azure sign-in | the platform team adds a federated credential per GitHub environment of the new repository on the pipeline identity (subject `repo:<owner>/<repository>:environment:<model\|agent>-<env>`), or gives the team its own identity with the same [permissions](#permissions); then `AZURE_CLIENT_ID` on each GitHub environment |
 | Hosted agents | `ACR_NAME` on its `agent-<env>` environments (the platform's registry for that environment), and AcrPull on that registry for each of its projects' identities (platform team) |
 
@@ -920,19 +974,21 @@ Rules across repositories:
 
 | Environment | Resources (today) | GitHub environments | Approval | Projects |
 |---|---|---|---|---|
-| **dev** | subscription `scbx-testing`: APIM `apim-agents-3471ad`, agent Foundry account `az-aif-tst-model-npr-01` (models in the gateway's models-only account `aif-tst-models-3471ad`) | `model-dev`, `agent-dev` | none | models-demo, proj-default |
-| **uat** | the same as dev until uat resources exist | `model-uat`, `agent-uat` | required reviewers | none yet |
-| **prd** | the same as dev until prd resources exist | `model-prd`, `agent-prd` | required reviewers | none yet |
+| **dev** | subscription `scbx-testing`: APIM `apim-agents-3471ad`, agent Foundry account `az-aif-tst-model-npr-01` (models in the gateway's models-only account `aif-tst-models-3471ad`) | `model-dev`, `agent-dev`, `agent-dev-release` | agent releases (`agent-dev-release`) | models-demo, proj-default |
+| **uat** | the same as dev until uat resources exist | `model-uat`, `agent-uat`, `agent-uat-release` | required reviewers | none yet |
+| **prd** | the same as dev until prd resources exist | `model-prd`, `agent-prd`, `agent-prd-release` | required reviewers | none yet |
 
 Pipeline identity: `id-promptops-pipeline`, with a federated credential per GitHub environment
-(`repo:<owner>/agent-deployment:environment:<model|agent>-<env>`). In the gateway repository this platform is its
+(`repo:<owner>/agent-deployment:environment:<model|agent>-<env>`; none for `agent-<env>-release`, whose job doesn't sign
+in). In the gateway repository this platform is its
 `test` environment.
 
 **Give uat or prd their own resources:**
 1. The platform team creates them (the gateway repository's platform stack and pipelines).
 2. Create a pipeline identity for the environment with a federated credential for each of its GitHub environments
    and the [permissions](#permissions).
-3. `scripts/set_github_environment.sh <env> KEY=VALUE ...` with the new coordinates and `AZURE_CLIENT_ID`.
+3. `scripts/set_github_environment.sh <env> KEY=VALUE ...` with the new coordinates and `AZURE_CLIENT_ID`, and
+   `scripts/set_release_reviewers.sh <env> <reviewers>` for the release approval.
 4. Add the environment to the repository variable `PLATFORM_ENVIRONMENTS` (e.g. `dev,uat,prd`); the next release tag
    promotes every project that doesn't restrict it.
 
@@ -966,6 +1022,7 @@ python scripts/tool_smoke.py models-demo ms-learn
 # agents
 python scripts/agent_pipeline.py deploy   proj-default
 python scripts/agent_pipeline.py evaluate proj-default
+python scripts/agent_pipeline.py release-plan proj-default   # what register would switch to, with the scores
 python scripts/agent_pipeline.py register proj-default
 python scripts/agent_pipeline.py smoke    proj-default
 ```

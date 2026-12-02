@@ -71,7 +71,7 @@ jobs:
     runs-on: ubuntu-latest
     environment: agent-dev
     timeout-minutes: 180
-    concurrency:   # same group as agent-deploy's unit: never evaluates while that project is being released
+    concurrency:   # same group as agent-deploy's agents job: never evaluates while that project is deployed and evaluated
       group: agents-${{ matrix.project }}-dev
       cancel-in-progress: false
     env:

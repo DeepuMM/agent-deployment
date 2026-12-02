@@ -9,6 +9,8 @@ One Foundry project = one APIM API (path from project.yaml); each agent in the p
   agent_pipeline.py validate [project ...]   offline checks of projects/<project>/ (no Azure access)
   agent_pipeline.py deploy   <project>       create a new Foundry version for each agent whose definition changed
   agent_pipeline.py evaluate <project>       Foundry evaluation of each new version; fails the run below the threshold
+  agent_pipeline.py release-plan <project>   what register would switch, with each new version's evaluation scores
+                                             (job summary); approval=true|false for the approval step
   agent_pipeline.py register <project>       named values (incl. pinned version), project API, policies, product,
                                              portal; lists the agent roles callers need
   agent_pipeline.py roles [project ...]      create the agent roles on the gateway's agent app (run by an owner of
@@ -1213,6 +1215,36 @@ def remind_agent_roles(name):
                 + ", ".join(f"{a} → `{t}`" for a, t in uses) + ".")
 
 
+def release_plan(name):
+    """Before register: per agent, the version the gateway serves now, the version register would switch it to and that
+    version's evaluation scores, in the job summary (what the approver looks at). approval=true when register would
+    switch at least one agent to a new version; otherwise nothing changes for callers and no approval is asked."""
+    p = load_project(name)
+    versions = load_state(name, "versions") or sys.exit("Run deploy first: no versions recorded for this run")
+    evals = load_state(name, "evals") or {}
+    rows, switch = [], []
+    for a in p["agents"]:
+        v, served = versions[a["name"]], served_version(a["name"])
+        if not v["new"]:
+            rows.append(f"| {a['name']} | v{served or '–'} | no change | | |")
+            continue
+        e = evals.get(a["name"]) or {}
+        scores = ", ".join(f"{k} {r:.0%}" for k, r in sorted((e.get("scores") or {}).items()))
+        report = f"[Foundry report]({e['report']})" if e.get("report") else ""
+        rows.append(f"| {a['name']} | v{served or '– (first release)'} | **v{v['version']}** | "
+                    f"{'passed' if e.get('passed') else '**not passed**'}: {scores or 'no scores'} | {report} |")
+        switch.append(f"{a['name']} v{v['version']}")
+    summary(f"### Release on the gateway: project `{name}`\n\n"
+            + (f"Waiting for approval to switch the gateway to {', '.join(switch)}. The evaluation tables above have "
+               "the detail per evaluator and the failing rows; approve or reject on the run page (Review deployments)."
+               if switch else "No new agent version: the gateway keeps serving the same versions, no approval needed.")
+            + "\n\n| Agent | Gateway serves | Switch to | Evaluation (pass rate per evaluator) | Report |\n"
+            "|---|---|---|---|---|\n" + "\n".join(rows))
+    if os.environ.get("GITHUB_OUTPUT"):
+        with open(os.environ["GITHUB_OUTPUT"], "a") as fh:
+            fh.write(f"approval={'true' if switch else 'false'}\n")
+
+
 def register(name):
     p = load_project(name)
     g = p["gateway"]
@@ -1360,7 +1392,8 @@ if __name__ == "__main__":
             run_gate(client, agent, ver)
     elif cmd == "roles":   # roles [project ...]: by an owner of the agent app
         sync_agent_roles(args or sorted(os.path.basename(os.path.dirname(x)) for x in glob.glob(os.path.join(PROJECTS, "*", "project.yaml"))))
-    elif cmd in ("deploy", "evaluate", "register", "smoke"):
-        {"deploy": deploy, "evaluate": evaluate, "register": register, "smoke": smoke}[cmd](args[0])
+    elif cmd in ("deploy", "evaluate", "release-plan", "register", "smoke"):
+        {"deploy": deploy, "evaluate": evaluate, "release-plan": release_plan, "register": register,
+         "smoke": smoke}[cmd](args[0])
     else:
         sys.exit(__doc__)

@@ -1,8 +1,13 @@
 # Unit: release the agents of ONE project in ONE environment (called by the agent-deploy pipeline).
-# Validate, then (not plan_only) new Foundry versions for changed agents, the evaluation gate (agents with evals.yaml
-# schema 2: the evaluation section, .github/actions/evaluate), the project API on the
-# gateway pinned to the evaluated versions, the Developer Portal, and the smoke tests through the gateway.
-# plan_only: validation only, no Azure access.
+#
+#   agents ─────────────────────────────► approve ──────────────► release
+#   validate, new Foundry versions,        a person approves        the project API on the gateway pinned to the
+#   evaluation gate, release plan          (GitHub environment      approved versions, live evaluation rules, the
+#   (scores in the job summary)            agent-<env>-release)     Developer Portal, smoke tests through the gateway
+#
+# approve runs only when the gateway would switch to a new agent version; otherwise release follows at once (the API,
+# portal and smoke tests are refreshed with the versions already live). A version that fails evaluation stops the run
+# in agents: nothing reaches approval. plan_only: validation only, no Azure access.
 name: _agents
 
 on:
@@ -18,13 +23,15 @@ permissions:
 
 jobs:
   agents:
-    name: ${{ inputs.plan_only && 'validate' || 'release' }} agents ${{ inputs.project }} (${{ inputs.environment }})
+    name: ${{ inputs.plan_only && 'validate' || 'evaluate' }} agents ${{ inputs.project }} (${{ inputs.environment }})
     runs-on: ubuntu-latest
     environment: agent-${{ inputs.environment }}
     concurrency:
       group: agents-${{ inputs.project }}-${{ inputs.environment }}
       cancel-in-progress: false
-    env:
+    outputs:
+      approval: ${{ steps.plan.outputs.approval }}
+    env:   # variables of the GitHub environment agent-<env> (only jobs running in it can read them)
       AZURE_SUBSCRIPTION_ID: ${{ vars.AZURE_SUBSCRIPTION_ID }}
       PORTAL_ANONYMOUS: ${{ vars.PORTAL_ANONYMOUS }}   # "true": products visible without portal sign-in
       ACR_NAME: ${{ vars.ACR_NAME }}                   # container registry for hosted agents' images
@@ -62,16 +69,74 @@ jobs:
           mode: gate
           project: ${{ inputs.project }}
           environment: ${{ inputs.environment }}
-      - name: Register the project API on the gateway and publish developer docs
+      - name: Release plan (what the gateway would switch to, with the scores)
+        id: plan
         if: ${{ !inputs.plan_only }}
+        run: python scripts/agent_pipeline.py release-plan ${{ inputs.project }}
+      # The versions deploy created and the evaluation results: release switches the gateway to exactly these.
+      - if: ${{ !inputs.plan_only }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-state-${{ inputs.project }}-${{ inputs.environment }}
+          path: .pipeline/*.json
+          include-hidden-files: true
+          if-no-files-found: error
+          overwrite: true
+
+  # The approval: the GitHub environment agent-<env>-release has required reviewers. The job does nothing else (no
+  # Azure sign-in); the reviewer reads the release plan and the evaluation tables in the agents job's summary.
+  approve:
+    name: approve release ${{ inputs.project }} (${{ inputs.environment }})
+    needs: agents
+    if: ${{ !inputs.plan_only && needs.agents.outputs.approval == 'true' }}
+    runs-on: ubuntu-latest
+    environment: agent-${{ inputs.environment }}-release
+    steps:
+      - run: echo "Release of ${{ inputs.project }} to the ${{ inputs.environment }} gateway approved"
+
+  release:
+    name: release agents ${{ inputs.project }} (${{ inputs.environment }})
+    needs: [agents, approve]
+    if: ${{ !cancelled() && !inputs.plan_only && needs.agents.result == 'success' && (needs.approve.result == 'success' || needs.approve.result == 'skipped') }}
+    runs-on: ubuntu-latest
+    environment: agent-${{ inputs.environment }}
+    concurrency:
+      group: agents-release-${{ inputs.project }}-${{ inputs.environment }}
+      cancel-in-progress: false
+    env:   # variables of the GitHub environment agent-<env> (only jobs running in it can read them)
+      AZURE_SUBSCRIPTION_ID: ${{ vars.AZURE_SUBSCRIPTION_ID }}
+      PORTAL_ANONYMOUS: ${{ vars.PORTAL_ANONYMOUS }}   # "true": products visible without portal sign-in
+      ACR_NAME: ${{ vars.ACR_NAME }}                   # container registry for hosted agents' images
+      AGENTS_APP_ID: ${{ vars.AGENTS_APP_ID }}         # the gateway's agent app: agent roles, callers' token audience
+      PLATFORM_ENVIRONMENT: ${{ inputs.environment }}  # hosted agents: env/<environment>.env and the platform's variables
+      PLATFORM_ENVIRONMENTS: ${{ vars.PLATFORM_ENVIRONMENTS }}  # the stages the platform offers
+      # The environment's coordinates: variables of the GitHub environment (nothing about environments is in Git).
+      APIM_SUBSCRIPTION_ID: ${{ vars.APIM_SUBSCRIPTION_ID }}
+      APIM_RESOURCE_GROUP: ${{ vars.APIM_RESOURCE_GROUP }}
+      APIM_NAME: ${{ vars.APIM_NAME }}
+      MODELS_PRODUCT: ${{ vars.MODELS_PRODUCT }}
+      FOUNDRY_SUBSCRIPTION_ID: ${{ vars.FOUNDRY_SUBSCRIPTION_ID }}
+      FOUNDRY_RESOURCE_GROUP: ${{ vars.FOUNDRY_RESOURCE_GROUP }}
+      FOUNDRY_ACCOUNT: ${{ vars.FOUNDRY_ACCOUNT }}
+      TELEMETRY_WORKSPACE_ID: ${{ vars.TELEMETRY_WORKSPACE_ID }}   # App Insights' workspace: custom evaluators reading telemetry
+    steps:
+      - uses: actions/checkout@v4
+      - uses: ./.github/actions/setup
+        with:
+          azure-client-id: ${{ vars.AZURE_CLIENT_ID }}
+          azure-tenant-id: ${{ vars.AZURE_TENANT_ID }}
+          azure-subscription-id: ${{ vars.AZURE_SUBSCRIPTION_ID }}
+      - uses: actions/download-artifact@v4
+        with:
+          name: release-state-${{ inputs.project }}-${{ inputs.environment }}
+          path: .pipeline
+      - name: Register the project API on the gateway and publish developer docs
         run: python scripts/agent_pipeline.py register ${{ inputs.project }}
       - name: Live evaluation rules (evals.yaml live, schema 2)
-        if: ${{ !inputs.plan_only }}
         uses: ./.github/actions/evaluate
         with:
           mode: live
           project: ${{ inputs.project }}
           environment: ${{ inputs.environment }}
       - name: Smoke test every agent through the gateway
-        if: ${{ !inputs.plan_only }}
         run: python scripts/agent_pipeline.py smoke ${{ inputs.project }}
