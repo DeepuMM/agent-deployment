@@ -44,8 +44,12 @@ run "creates_the_foundry_project" {
   command = plan
 
   variables {
-    project      = "cs-fixture" # tests/fixtures/projects/cs-fixture: foundry.project shared-foundry, not adopted
-    projects_dir = "tests/fixtures/projects"
+    project                           = "cs-fixture" # tests/fixtures/projects/cs-fixture: foundry.project shared-foundry, not adopted
+    projects_dir                      = "tests/fixtures/projects"
+    foundry_account_capability_host   = "platform-agents"
+    foundry_thread_storage_connection = "platform-cosmos"
+    foundry_storage_connection        = "platform-storage"
+    foundry_vector_store_connection   = "platform-search"
   }
 
   override_data {
@@ -74,6 +78,22 @@ run "creates_the_foundry_project" {
     condition     = output.foundry_project_endpoint == "https://aif-sbx-agents-bbf0o.services.ai.azure.com/api/projects/shared-foundry"
     error_message = "The agent pipeline deploys to this endpoint."
   }
+  assert {
+    condition     = azapi_resource.project_capability_host[0].parent_id == local.project_id && azapi_resource.project_capability_host[0].name == "agents"
+    error_message = "The capability host must belong to the configured Foundry project, not the repository folder name."
+  }
+  assert {
+    condition = (
+      azapi_resource.project_capability_host[0].body.properties.threadStorageConnections[0] == "platform-cosmos" &&
+      azapi_resource.project_capability_host[0].body.properties.storageConnections[0] == "platform-storage" &&
+      azapi_resource.project_capability_host[0].body.properties.vectorStoreConnections[0] == "platform-search"
+    )
+    error_message = "The capability host must explicitly reference all three platform connections."
+  }
+  assert {
+    condition     = data.azapi_resource.account_capability_host[0].resource_id == "${local.account_id}/capabilityHosts/platform-agents"
+    error_message = "Standard setup must check the existing account capability host."
+  }
 }
 
 run "builds_connection_and_policy_from_registry" {
@@ -93,6 +113,10 @@ run "builds_connection_and_policy_from_registry" {
     }
   }
 
+  assert {
+    condition     = length(azapi_resource.project_capability_host) == 0 && length(data.azapi_resource.account_capability_host) == 0
+    error_message = "Basic setup must not create or look up a capability host."
+  }
   assert {
     condition     = azapi_resource.connection.body.properties.target == "https://apim.azure-api.net/models/models-demo"
     error_message = "Connection should target the project's model API."
@@ -118,6 +142,29 @@ run "builds_connection_and_policy_from_registry" {
     condition     = !strcontains(azurerm_api_management_api_policy.models.xml_content, "name=\"cs-")
     error_message = "models-demo sets no content_safety: every setting is left to the fragment's platform default."
   }
+}
+
+run "rejects_incomplete_capability_host_configuration" {
+  command = plan
+
+  variables {
+    foundry_storage_connection = "platform-storage"
+  }
+
+  override_data {
+    target = data.azapi_resource_list.named_values
+    values = {
+      output = {
+        value = [
+          { name = "tool-meta-models-demo-ms-learn", properties = { value = "{\"project\":\"models-demo\",\"name\":\"ms-learn\",\"endpoint\":\"https://apim.azure-api.net/tools/models-demo/ms-learn/mcp\",\"foundry_projects\":[\"models-demo\"],\"tools\":[{\"name\":\"microsoft_docs_search\",\"impact\":\"read\"}]}" } },
+          { name = "agents-app-id", properties = { value = "11111111-2222-3333-4444-555555555555" } },
+          { name = "model-meta-gpt-5-4-mini", properties = { value = "{\"name\":\"gpt-5.4-mini\",\"backend_id\":\"b\",\"deployment\":\"gpt-5.4-mini\",\"kill_switch\":\"ks\",\"model\":\"gpt-5.4-mini\",\"version\":\"v\",\"format\":\"OpenAI\",\"capacity_tpm\":250000}" } },
+        ]
+      }
+    }
+  }
+
+  expect_failures = [var.foundry_account_capability_host]
 }
 
 run "resolves_content_safety_per_model" {

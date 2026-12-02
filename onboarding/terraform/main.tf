@@ -88,6 +88,30 @@ import {
   id       = "${local.account_id}/projects/${each.key}"
 }
 
+## Standard agent setup references existing platform connections; basic setup leaves the host unconfigured.
+
+resource "azapi_resource" "project_capability_host" {
+  count     = var.foundry_account_capability_host != "" ? 1 : 0
+  type      = "Microsoft.CognitiveServices/accounts/projects/capabilityHosts@2025-06-01"
+  name      = "agents"
+  parent_id = local.project_id
+
+  body = {
+    properties = {
+      threadStorageConnections = [var.foundry_thread_storage_connection]
+      storageConnections       = [var.foundry_storage_connection]
+      vectorStoreConnections   = [var.foundry_vector_store_connection]
+    }
+  }
+
+  timeouts {
+    create = "60m"
+    delete = "60m"
+  }
+
+  depends_on = [azapi_resource.foundry_project, data.azapi_resource.account_capability_host]
+}
+
 ## The project's model API: https://<apim>/models/<project>/deployments/<model>/chat/completions
 ## Only this project's Foundry identity may call it (token claim xms_mirid); limits per model in the policy.
 

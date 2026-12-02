@@ -5,6 +5,12 @@ data "azapi_resource" "agents_account" {
   resource_id = local.account_id
 }
 
+data "azapi_resource" "account_capability_host" {
+  count       = var.foundry_account_capability_host != "" ? 1 : 0
+  type        = "Microsoft.CognitiveServices/accounts/capabilityHosts@2025-06-01"
+  resource_id = "${local.account_id}/capabilityHosts/${var.foundry_account_capability_host}"
+}
+
 data "azurerm_api_management" "this" {
   name                = local.env.gateway.apim_name
   resource_group_name = local.env.gateway.resource_group

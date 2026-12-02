@@ -36,6 +36,10 @@ jobs:
       TF_VAR_foundry_subscription_id: ${{ vars.FOUNDRY_SUBSCRIPTION_ID }}
       TF_VAR_foundry_resource_group: ${{ vars.FOUNDRY_RESOURCE_GROUP }}
       TF_VAR_foundry_account: ${{ vars.FOUNDRY_ACCOUNT }}
+      TF_VAR_foundry_account_capability_host: ${{ vars.FOUNDRY_ACCOUNT_CAPABILITY_HOST }}
+      TF_VAR_foundry_thread_storage_connection: ${{ vars.FOUNDRY_THREAD_STORAGE_CONNECTION }}
+      TF_VAR_foundry_storage_connection: ${{ vars.FOUNDRY_STORAGE_CONNECTION }}
+      TF_VAR_foundry_vector_store_connection: ${{ vars.FOUNDRY_VECTOR_STORE_CONNECTION }}
       ARM_USE_OIDC: "true"
       ARM_USE_AZUREAD: "true"
       ARM_CLIENT_ID: ${{ vars.AZURE_CLIENT_ID }}

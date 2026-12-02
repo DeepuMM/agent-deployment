@@ -59,6 +59,42 @@ variable "foundry_account" {
   type        = string
 }
 
+variable "foundry_account_capability_host" {
+  description = "Existing account capability host name. Set with all three connection names to enable the project's standard agent setup."
+  type        = string
+  default     = ""
+  nullable    = false
+
+  validation {
+    condition = (
+      alltrue([for v in [var.foundry_account_capability_host, var.foundry_thread_storage_connection, var.foundry_storage_connection, var.foundry_vector_store_connection] : v == ""]) ||
+      alltrue([for v in [var.foundry_account_capability_host, var.foundry_thread_storage_connection, var.foundry_storage_connection, var.foundry_vector_store_connection] : trimspace(v) != "" && v == trimspace(v)])
+    )
+    error_message = "Set foundry_account_capability_host, foundry_thread_storage_connection, foundry_storage_connection and foundry_vector_store_connection together, without surrounding whitespace, or leave all four empty for basic setup."
+  }
+}
+
+variable "foundry_thread_storage_connection" {
+  description = "Existing Cosmos DB connection name available to the project for agent threads. GitHub variable FOUNDRY_THREAD_STORAGE_CONNECTION."
+  type        = string
+  default     = ""
+  nullable    = false
+}
+
+variable "foundry_storage_connection" {
+  description = "Existing Azure Storage connection name available to the project for agent files. GitHub variable FOUNDRY_STORAGE_CONNECTION."
+  type        = string
+  default     = ""
+  nullable    = false
+}
+
+variable "foundry_vector_store_connection" {
+  description = "Existing Azure AI Search connection name available to the project for vector stores. GitHub variable FOUNDRY_VECTOR_STORE_CONNECTION."
+  type        = string
+  default     = ""
+  nullable    = false
+}
+
 variable "platform_environments" {
   description = "The stages the platform offers, comma-separated (repository variable PLATFORM_ENVIRONMENTS); a project's environments only restricts them."
   type        = string

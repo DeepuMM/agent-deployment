@@ -157,8 +157,9 @@ The pipeline identity (one per environment) needs:
 
 Set up by the gateway repository, not here: APIM's managed identity (system-assigned, or the user-assigned one in the gateway's `APIM_IDENTITY_CLIENT_ID`) has **Foundry User** on the agent account (so the
 gateway can call the agents) and the custom role **Foundry Agent User Identity Impersonation** there (so it can pass
-the caller's identity to hosted agents); the Foundry projects' own identities need no role (they only call the
-gateway). In test, `id-promptops-pipeline` has Contributor on the resource group, which covers the Contributor-level
+the caller's identity to hosted agents); in basic setup the Foundry projects' own identities need no backing-storage
+role (they only call the gateway). Standard setup additionally requires access to the configured storage and search
+resources, granted by the platform. In test, `id-promptops-pipeline` has Contributor on the resource group, which covers the Contributor-level
 rows (see the gateway repository's `gateway/test-setup/`).
 
 ## Two repositories
@@ -209,6 +210,7 @@ One Terraform run per project creates everything the use case needs before its f
 | Created | Where | Notes |
 |---|---|---|
 | **Foundry project** `foundry.project` | the environment's agent Foundry account | with its own managed identity; the account has no model deployments |
+| **Project capability host** `agents` (optional) | the Foundry project | standard agent setup, using existing platform Cosmos DB, Storage and AI Search connections |
 | Model API `models-<project>`, path `models/<project>` | APIM | only this project's Foundry identity may call it (`401` otherwise); routing table per allowed model with its token limits and content safety settings; includes the shared fragments |
 | Token allocation `model-limit-<project>-<model>` | APIM named value | checked against the model's capacity minus other projects' shares |
 | **AI Gateway connection** `models.connection` | the Foundry project | agents use `"<connection>/<model>"`; static list of the allowed models |
@@ -236,6 +238,30 @@ models:
 ```
 
 Agents then set `model: <connection>/<model>` (and the evaluation judge `judge_model` the same way).
+
+### Optional standard agent setup
+
+To create the project's `agents` capability host, set all four GitHub environment variables on `model-<env>`
+(or pass the corresponding Terraform inputs directly):
+
+| GitHub variable | Terraform input | Value to provide |
+|---|---|---|
+| `FOUNDRY_ACCOUNT_CAPABILITY_HOST` | `foundry_account_capability_host` | Existing account-level capability host name |
+| `FOUNDRY_THREAD_STORAGE_CONNECTION` | `foundry_thread_storage_connection` | Existing Cosmos DB connection name |
+| `FOUNDRY_STORAGE_CONNECTION` | `foundry_storage_connection` | Existing Azure Storage connection name |
+| `FOUNDRY_VECTOR_STORE_CONNECTION` | `foundry_vector_store_connection` | Existing Azure AI Search connection name |
+
+Leave all four unset for the existing basic (Microsoft-managed storage) setup. Partial configuration fails validation.
+These settings apply to each project onboarded in that environment. The account host must already exist, and all
+three connections must be available to each target project; the platform must grant each project's managed identity
+the required backing-resource permissions. This stack does not create shared resources, connections or RBAC.
+The pipeline needs Contributor on the Foundry account to create capability hosts.
+
+If a project already has a capability host, import it into `azapi_resource.project_capability_host[0]` before applying;
+the configured name is `agents`, and Foundry permits only one host per project. Capability hosts cannot be updated
+in place; changing their connections requires a planned deletion and recreation, which disrupts agents using them.
+Provisioning can take 10-20 minutes; Terraform waits up to 60 minutes.
+See [capability host requirements](https://learn.microsoft.com/azure/foundry/agents/concepts/capability-hosts).
 
 **Rules** (checked on the pull request by `ci` and the project's plan, and by the onboarding plan, before anything changes):
 
