@@ -369,7 +369,7 @@ shows the expected and actual result per project.
 | Project | Foundry project | Connection | Agent API | Tokens per minute | Content safety |
 |---|---|---|---|---|---|
 | `models-demo` | `models-demo` (created by onboarding) | `platform-models` | `ai/models-demo` | 20,000 of `gpt-5.4-mini`'s 200,000 | platform defaults |
-| `proj-default` | `proj-default` (adopted: existed before onboarding) | `proj-default-models` | `ai/proj-default` | 20,000 | `violence: 2` |
+| `proj-default` | `proj-default` (adopted: existed before onboarding) | `proj-default-models` | `ai/proj-default` | 60,000 (a hosted agent with skills uses ~5,000 tokens per question) | `violence: 2` |
 
 Agents: `models-demo`: `demo-assistant` (prompt), `basic-code-agent` (hosted, code); `proj-default`:
 `expense-policy-agent`, `leave-policy-agent` (prompt), `expense-claim-agent` (hosted, skills from the toolbox
