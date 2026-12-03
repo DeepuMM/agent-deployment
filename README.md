@@ -865,7 +865,7 @@ az role assignment create --assignee-object-id <agent identity> --assignee-princ
   --role "Foundry User" --scope /subscriptions/<sub>/resourceGroups/<rg>/providers/Microsoft.CognitiveServices/accounts/<account>/projects/<project>
 ```
 
-**Order and evaluation.** Hosted agents have no `live` evaluation: Foundry's evaluation rules don't support them (`validate` refuses it). agent-deploy waits for this commit's skills-release run. A hosted agent is evaluated with
+**Order and evaluation.** Live evaluation of a hosted agent is a scheduled evaluation of its traces (`live: every_hours, max_traces`; see `evaluators/README.md`), because Foundry's response rules are for prompt agents only. agent-deploy waits for this commit's skills-release run. A hosted agent is evaluated with
 whatever its toolbox serves at that moment; a skill release itself is gated by the skill's own tests and approval,
 and agent-eval's nightly report evaluates the served agents with the skills they then get.
 

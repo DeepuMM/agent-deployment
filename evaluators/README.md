@@ -296,12 +296,21 @@ gate:
 publish_custom_to_foundry: true                # optional (default false): custom scores also stored in Foundry (below)
 
 live:                                          # optional: score a sample of production answers (section 5)
-  sampling_rate: 15                            # % of the agent's completed responses
-  max_hourly_runs: 20                          # cap on scored responses per hour
+  sampling_rate: 15                            # prompt agents: % of the agent's completed responses
+  max_hourly_runs: 20                          # prompt agents: cap on scored responses per hour
   evaluators: [relevance, violence, on-topic-cited]
 ```
 
-`live` is for prompt agents only: Foundry's evaluation rules don't support hosted agents ("Hosted, managed harness, and external agents are not supported"), and `validate` refuses `live` on a hosted agent. `live` lists evaluators by name from `evaluators`. Production answers have no golden row, so only judges of the answer
+A hosted agent sets how often its traces are scored instead (expense-claim-agent):
+
+```yaml
+live:
+  every_hours: 1                               # hosted agents: score the last N hours' traffic every N hours
+  max_traces: 20                               # hosted agents: sample per run
+  evaluators: [relevance, violence, in-scope]
+```
+
+How live evaluation works depends on the agent kind. Prompt agents: a Foundry rule on every completed response, sampled (`sampling_rate`, `max_hourly_runs`). Hosted agents: Foundry's response rules don't support them ("Hosted, managed harness, and external agents are not supported"), so the rule is a **scheduled evaluation of the agent's traces** instead: every `every_hours` hours Foundry samples up to `max_traces` traces of that window from Application Insights and scores each turn (the user's question and the agent's final answer); a window without traffic is skipped. `validate` checks that each kind uses its own fields. `live` lists evaluators by name from `evaluators`. Production answers have no golden row, so only judges of the answer
 alone qualify: `builtin`, `rubric`, and `prompt` evaluators whose prompt has no `{{ground_truth}}`. Code evaluators
 (they need `expected`) and custom ones (they run in the pipeline) can't be listed; `validate` checks all of this.
 
@@ -401,7 +410,7 @@ environment from `scripts/requirements-eval.txt`), used by two pipelines:
 |---|---|---|---|---|
 | `agent-deploy` (`_agents.yml`, step after deploy) | `gate` | an agent's definition changed | the new version deploy just created | a version that failed stops the run, and the previous version stays live. Versions that passed wait for a person's approval (below); then `register` switches the gateway to them |
 | `agent-eval` | `report` | nightly; a change to `evaluators/`, `eval/` or `evals.yaml`; by hand | the version the gateway serves | none; a failing evaluator fails the run |
-| `agent-deploy` (`_agents.yml`, release job, after `register`) | `live` | every release of the project | production answers of the agent, any version | sets the Foundry rule `<agent>-live` from `live`; an agent without `live` has its rule switched off |
+| `agent-deploy` (`_agents.yml`, release job, after `register`) | `live` | every release of the project | production answers of the agent, any version | sets the Foundry rule `<agent>-live` from `live` (prompt agents: on each response; hosted agents: a scheduled evaluation of their traces); an agent without `live` has its rule switched off |
 
 Per agent version:
 
@@ -429,9 +438,11 @@ has a new version, `approve` is skipped and `release` runs at once. Every case, 
 Both pipelines share a concurrency group per project and environment (the `agents` job), so an evaluation never runs
 while that project is being deployed and evaluated.
 
-Live evaluation: the rule `<agent>-live` fires on every completed response of the agent, whichever version answered, and
-Foundry scores `sampling_rate` % of them (at most `max_hourly_runs` an hour) with the `live` evaluators, through the
-judge model. Results are runs of the evaluation "`<agent>` live evaluation" in Foundry (Evaluations); a change to the
+Live evaluation: for a prompt agent, the rule `<agent>-live` fires on every completed response of the agent, whichever
+version answered, and Foundry scores `sampling_rate` % of them (at most `max_hourly_runs` an hour) with the `live`
+evaluators, through the judge model. For a hosted agent, `<agent>-live` is a timer rule: every `every_hours` hours
+Foundry samples up to `max_traces` of the agent's traces from that window (Application Insights; the traces carry the
+messages) and scores each turn. A quiet window shows as a skipped run ("No trace data found"). Results are runs of the evaluation "`<agent>` live evaluation" in Foundry (Evaluations); a change to the
 `live` evaluators starts a new evaluation, so earlier runs stay comparable. Scoring uses the project's model budget:
 keep `sampling_rate` low for busy agents. Live scores alert nobody yet; they are for trends and for finding rows to
 add to the golden set.

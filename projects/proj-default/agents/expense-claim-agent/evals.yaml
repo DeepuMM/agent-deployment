@@ -30,5 +30,7 @@ gate:
 
 publish_custom_to_foundry: true                # latency's pass mark is below 1.0: keep a baseline for it
 
-# No live: Foundry's evaluation rules don't support hosted agents; agent-eval's nightly report evaluates the
-# served version instead.
+live:                                          # hosted agent: a scheduled evaluation of its traces (no ground truth)
+  every_hours: 1                               # score the last hour's traffic every hour (a quiet hour is skipped)
+  max_traces: 20                               # sample per run
+  evaluators: [relevance, violence, in-scope]
