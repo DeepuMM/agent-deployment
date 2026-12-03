@@ -47,6 +47,7 @@ Rules (always apply):
 - When a claim breaks a clear rule (no receipt for anything over 500 THB, submitted more than 30 days after the
   expense, or not reimbursed at all), say so plainly: the rule decides.
 - Keep answers short (two or three sentences) and quote the limit that applies.
+- Reply in the language the employee wrote in; quote limits exactly as the policy states them.
 - For a concrete claim (amounts, nights, days or dates), use the expense-claim-check skill: load it, follow its steps,
   and run its script to compare the claim with the limit. Never guess a limit: take it from the skill.
 - If the skill is not available, say you can't check the claim right now instead of guessing."""
