@@ -80,7 +80,7 @@ def load(project):
             continue
         ev = yaml.safe_load(open(os.path.join(base, a["evals_file"]), encoding="utf-8")) or {}
         if ev.get("schema") == 2:
-            agents.append({"name": a["name"], "base": base, "evals": ev})
+            agents.append({"name": a["name"], "base": base, "evals": ev, "kind": a.get("kind", "prompt")})
     return endpoint, agents
 
 
@@ -578,11 +578,17 @@ def evaluate_agent(project, oai, a, version, mode):
 
 # ----------------------------------------------------------------------------- live evaluation
 def sync_live(project, oai, a):
-    """Rule <agent>-live: on every completed response of the agent (any version), Foundry scores a sampling_rate %
-    sample (at most max_hourly_runs runs an hour) with the evaluators listed in `live`. Without `live` the rule, if
-    the pipeline made one, is switched off (kept, so its history stays)."""
+    """Rule <agent>-live, scored with the evaluators listed in `live`:
+    - prompt agents: on every completed response of the agent (any version), Foundry scores a sampling_rate % sample
+      (at most max_hourly_runs runs an hour);
+    - hosted agents (Foundry's response rules don't support them): every every_hours hours, Foundry samples up to
+      max_traces of the agent's traces from that window and scores each turn (the user's question and the agent's final
+      answer). The traces must carry the messages (Agent Framework records them); a window without traffic is skipped.
+    Without `live` the rule, if the pipeline made one, is switched off (kept, so its history stays)."""
+    import datetime
     from azure.ai.projects.models import (ContinuousEvaluationRuleAction, EvaluationRule, EvaluationRuleEventType,
-                                          EvaluationRuleFilter)
+                                          EvaluationRuleFilter, HourlyRecurrenceSchedule, RecurrenceTrigger,
+                                          TraceEvaluationRuleAction, TracesEvalRunDataSource)
     from azure.core.exceptions import HttpResponseError
     rule_id, live = f"{a['name']}-live", a["evals"].get("live")
     existing = next((r for r in project.evaluation_rules.list() if r.id == rule_id), None)
@@ -590,28 +596,44 @@ def sync_live(project, oai, a):
         if existing and existing.enabled:
             project.evaluation_rules.create_or_update(id=rule_id, evaluation_rule=EvaluationRule(
                 display_name=existing.display_name, description=existing.description, action=existing.action,
-                event_type=existing.event_type, filter=existing.filter, enabled=False))
+                event_type=existing.event_type, filter=existing.filter, schedule=existing.schedule, enabled=False))
             summary(f"- **{a['name']}**: no `live` in evals.yaml; live evaluation `{rule_id}` switched off")
         else:
             print(f"{a['name']}: no live evaluation configured")
         return
     register_evaluators(project, a)
     crit = criteria(a["evals"], live=True)
-    key = sha(json.dumps(crit, sort_keys=True))
+    hosted = a.get("kind") == "hosted"
+    key = sha(json.dumps(crit, sort_keys=True) + ("traces" if hosted else ""))
     ev = next((e for e in oai.evals.list(limit=100)
                if (e.metadata or {}).get("agent") == a["name"] and (e.metadata or {}).get("live_key") == key), None)
     if not ev:   # a new evaluation when the live evaluators change; earlier runs stay under the previous one
         ev = oai.evals.create(name=f"{a['name']} live evaluation",
                               metadata={"agent": a["name"], "live_key": key, "pipeline": "agent-deployment"},
-                              data_source_config={"type": "azure_ai_source", "scenario": "responses"},
+                              data_source_config={"type": "azure_ai_source", "scenario": "traces" if hosted else "responses"},
                               testing_criteria=crit)
-    rate, hourly = live["sampling_rate"], live["max_hourly_runs"]
-    rule = EvaluationRule(
-        display_name=f"{a['name']} live evaluation ({rate}% sample)",
-        description=f"Managed by the agent-deployment pipeline (evals.yaml live): {', '.join(live['evaluators'])}",
-        action=ContinuousEvaluationRuleAction(eval_id=ev.id, max_hourly_runs=hourly, sampling_rate=rate),
-        event_type=EvaluationRuleEventType.RESPONSE_COMPLETED, filter=EvaluationRuleFilter(agent_name=a["name"]),
-        enabled=True)
+    described = f"Managed by the agent-deployment pipeline (evals.yaml live): {', '.join(live['evaluators'])}"
+    if hosted:
+        every, most = live["every_hours"], live["max_traces"]
+        # keep the existing rule's start time, so a re-release doesn't move the schedule
+        start = ((existing.schedule or {}).get("startTime") if existing and existing.schedule else None) or \
+            (datetime.datetime.now(datetime.timezone.utc) + datetime.timedelta(minutes=5)).strftime("%Y-%m-%dT%H:%M:%SZ")
+        rule = EvaluationRule(
+            display_name=f"{a['name']} live evaluation (traces every {every} h, up to {most})", description=described,
+            action=TraceEvaluationRuleAction(eval_id=ev.id, evaluation_level="turn", source=TracesEvalRunDataSource(
+                agent_name=a["name"], lookback_hours=every, max_traces=most)),
+            event_type="timerTrigger", filter=EvaluationRuleFilter(agent_name=a["name"]),
+            schedule=RecurrenceTrigger(interval=every, schedule=HourlyRecurrenceSchedule(), start_time=start),
+            enabled=True)
+        how = f"every {every} h, up to {most} traces of that window"
+    else:
+        rate, hourly = live["sampling_rate"], live["max_hourly_runs"]
+        rule = EvaluationRule(
+            display_name=f"{a['name']} live evaluation ({rate}% sample)", description=described,
+            action=ContinuousEvaluationRuleAction(eval_id=ev.id, max_hourly_runs=hourly, sampling_rate=rate),
+            event_type=EvaluationRuleEventType.RESPONSE_COMPLETED, filter=EvaluationRuleFilter(agent_name=a["name"]),
+            enabled=True)
+        how = f"{rate}% of answers, at most {hourly} runs an hour"
     for attempt in range(1, 5):   # a new rule is sometimes refused for a minute ("could not access the project")
         try:
             project.evaluation_rules.create_or_update(id=rule_id, evaluation_rule=rule)
@@ -621,8 +643,8 @@ def sync_live(project, oai, a):
                 raise
             print(f"  rule {rule_id} not accepted yet ({str(e).splitlines()[0][:160]}); retrying in 60s")
             time.sleep(60)
-    summary(f"- **{a['name']}**: live evaluation `{rule_id}`: {rate}% of answers, at most {hourly} runs an hour, "
-            f"scored by {', '.join(live['evaluators'])} (evaluation `{ev.id}`)")
+    summary(f"- **{a['name']}**: live evaluation `{rule_id}`: {how}, scored by {', '.join(live['evaluators'])} "
+            f"(evaluation `{ev.id}`)")
 
 
 # ----------------------------------------------------------------------------- commands
