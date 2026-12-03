@@ -70,7 +70,8 @@ resource "azapi_resource" "foundry_project" {
   parent_id = local.account_id
   location  = data.azapi_resource.agents_account.location
   identity {
-    type = "SystemAssigned"
+    type         = "UserAssigned"
+    identity_ids = [var.foundry_user_assigned_identity_id]
   }
   body = {
     properties = {
@@ -113,7 +114,7 @@ resource "azapi_resource" "project_capability_host" {
 }
 
 ## The project's model API: https://<apim>/models/<project>/deployments/<model>/chat/completions
-## Only this project's Foundry identity may call it (token claim xms_mirid); limits per model in the policy.
+## Only the Foundry projects' user-assigned identity may call it (token claim xms_mirid); limits per model in the policy.
 
 resource "azurerm_api_management_api" "models" {
   name                  = "models-${var.project}"

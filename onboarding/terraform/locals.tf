@@ -40,8 +40,10 @@ locals {
   account_id       = "/subscriptions/${local.foundry.subscription_id}/resourceGroups/${local.foundry.resource_group}/providers/Microsoft.CognitiveServices/accounts/${local.foundry.account_name}"
   project_id       = "${local.account_id}/projects/${local.foundry_project}"
   project_endpoint = "https://${local.foundry.account_name}.services.ai.azure.com/api/projects/${local.foundry_project}"
-  # Token claim xms_mirid carries the calling project's resource ID in this exact form (lowercase resourcegroups).
-  project_mirid = "/subscriptions/${local.foundry.subscription_id}/resourcegroups/${local.foundry.resource_group}/providers/Microsoft.CognitiveServices/accounts/${local.foundry.account_name}/projects/${local.foundry_project}"
+  # The projects run as one user-assigned identity, so the token claim xms_mirid carries that identity's resource ID
+  # in this exact form (lowercase resourcegroups), not the project's.
+  uami_parts    = regex("(?i)^/subscriptions/(?P<sub>[^/]+)/resourcegroups/(?P<rg>[^/]+)/providers/microsoft\\.managedidentity/userassignedidentities/(?P<name>[^/]+)$", var.foundry_user_assigned_identity_id)
+  project_mirid = "/subscriptions/${local.uami_parts.sub}/resourcegroups/${local.uami_parts.rg}/providers/Microsoft.ManagedIdentity/userAssignedIdentities/${local.uami_parts.name}"
 
   # Named values on the gateway, read through ARM.
   # Fragments the model API policy includes, and which of them are deployed on the gateway.

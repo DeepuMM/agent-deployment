@@ -59,6 +59,16 @@ variable "foundry_account" {
   type        = string
 }
 
+variable "foundry_user_assigned_identity_id" {
+  description = "Resource ID of the existing user-assigned managed identity the Foundry projects run as. GitHub variable FOUNDRY_USER_ASSIGNED_IDENTITY_ID."
+  type        = string
+
+  validation {
+    condition     = can(regex("(?i)^/subscriptions/[^/]+/resourcegroups/[^/]+/providers/microsoft\\.managedidentity/userassignedidentities/[^/]+$", var.foundry_user_assigned_identity_id))
+    error_message = "foundry_user_assigned_identity_id must be the resource ID of a user-assigned managed identity: /subscriptions/<id>/resourceGroups/<rg>/providers/Microsoft.ManagedIdentity/userAssignedIdentities/<name>."
+  }
+}
+
 variable "foundry_account_capability_host" {
   description = "Existing account capability host name. Set with all three connection names to enable the project's standard agent setup."
   type        = string

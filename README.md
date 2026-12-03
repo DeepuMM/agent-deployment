@@ -129,6 +129,7 @@ set, written by `scripts/set_github_environment.sh <env> KEY=VALUE ...`:
 | `APIM_SUBSCRIPTION_ID`, `APIM_RESOURCE_GROUP`, `APIM_NAME` | the AI gateway | `apim-agents-3471ad` |
 | `MODELS_PRODUCT` | product of model and tool APIs | `platform-models` |
 | `FOUNDRY_SUBSCRIPTION_ID`, `FOUNDRY_RESOURCE_GROUP`, `FOUNDRY_ACCOUNT` | the agent Foundry account | `az-aif-tst-model-npr-01` |
+| `FOUNDRY_USER_ASSIGNED_IDENTITY_ID` | resource ID of the existing user-assigned managed identity the Foundry projects run as (also the caller the gateway accepts: token claim `xms_mirid`) | provided by the platform team |
 | `TF_STATE_RESOURCE_GROUP`, `TF_STATE_STORAGE_ACCOUNT`, `TF_STATE_CONTAINER` | Terraform state | `stscbxtf3471ad5a` / `tfstate` |
 | `PORTAL_ANONYMOUS` | `true`: products visible in the portal without sign-in | `false` |
 | `ACR_NAME` (`agent-<env>`) | container registry for hosted agents' images | `acrscbx3471ad` |
@@ -209,7 +210,7 @@ One Terraform run per project creates everything the use case needs before its f
 
 | Created | Where | Notes |
 |---|---|---|
-| **Foundry project** `foundry.project` | the environment's agent Foundry account | with its own managed identity; the account has no model deployments |
+| **Foundry project** `foundry.project` | the environment's agent Foundry account | runs as the environment's existing **user-assigned identity** (`FOUNDRY_USER_ASSIGNED_IDENTITY_ID`); the account has no model deployments |
 | **Project capability host** `agents` (optional) | the Foundry project | standard agent setup, using existing platform Cosmos DB, Storage and AI Search connections |
 | Model API `models-<project>`, path `models/<project>` | APIM | only this project's Foundry identity may call it (`401` otherwise); routing table per allowed model with its token limits and content safety settings; includes the shared fragments |
 | Token allocation `model-limit-<project>-<model>` | APIM named value | checked against the model's capacity minus other projects' shares |

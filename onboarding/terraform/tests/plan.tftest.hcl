@@ -10,6 +10,8 @@ variables {
   foundry_subscription_id = "8c85e375-8177-4a9c-8389-441a77137e47"
   foundry_resource_group  = "rg-ai-gateway-sandbox"
   foundry_account         = "aif-sbx-agents-bbf0o"
+  # Existing user-assigned identity the Foundry projects run as (mixed-case resourceGroups, as ARM returns it).
+  foundry_user_assigned_identity_id = "/subscriptions/8c85e375-8177-4a9c-8389-441a77137e47/resourceGroups/rg-ai-gateway-sandbox/providers/Microsoft.ManagedIdentity/userAssignedIdentities/id-foundry-projects"
 }
 
 # models-demo adopts its existing Foundry project (foundry.existing: true); mocked providers can't import, so the
@@ -71,8 +73,16 @@ run "creates_the_foundry_project" {
     error_message = "The Foundry project is created in the environment's agent account."
   }
   assert {
-    condition     = azapi_resource.foundry_project["shared-foundry"].location == "eastus2" && azapi_resource.foundry_project["shared-foundry"].identity[0].type == "SystemAssigned"
-    error_message = "The project sits in the account's region and has its own managed identity (it calls the gateway)."
+    condition     = azapi_resource.foundry_project["shared-foundry"].location == "eastus2" && azapi_resource.foundry_project["shared-foundry"].identity[0].type == "UserAssigned"
+    error_message = "The project sits in the account's region and runs as a user-assigned identity (it calls the gateway)."
+  }
+  assert {
+    condition     = one(azapi_resource.foundry_project["shared-foundry"].identity[0].identity_ids) == var.foundry_user_assigned_identity_id
+    error_message = "The project must be attached to the configured user-assigned identity."
+  }
+  assert {
+    condition     = strcontains(azurerm_api_management_api_policy.models.xml_content, "/subscriptions/8c85e375-8177-4a9c-8389-441a77137e47/resourcegroups/rg-ai-gateway-sandbox/providers/Microsoft.ManagedIdentity/userAssignedIdentities/id-foundry-projects\"")
+    error_message = "The gateway caller check must use the user-assigned identity's resource ID (lowercase resourcegroups), not the project's."
   }
   assert {
     condition     = output.foundry_project_endpoint == "https://aif-sbx-agents-bbf0o.services.ai.azure.com/api/projects/shared-foundry"
@@ -142,6 +152,29 @@ run "builds_connection_and_policy_from_registry" {
     condition     = !strcontains(azurerm_api_management_api_policy.models.xml_content, "name=\"cs-")
     error_message = "models-demo sets no content_safety: every setting is left to the fragment's platform default."
   }
+}
+
+run "rejects_a_non_identity_resource_id" {
+  command = plan
+
+  variables {
+    foundry_user_assigned_identity_id = "/subscriptions/8c85e375-8177-4a9c-8389-441a77137e47/resourceGroups/rg/providers/Microsoft.CognitiveServices/accounts/a"
+  }
+
+  override_data {
+    target = data.azapi_resource_list.named_values
+    values = {
+      output = {
+        value = [
+          { name = "tool-meta-models-demo-ms-learn", properties = { value = "{\"project\":\"models-demo\",\"name\":\"ms-learn\",\"endpoint\":\"https://apim.azure-api.net/tools/models-demo/ms-learn/mcp\",\"foundry_projects\":[\"models-demo\"],\"tools\":[{\"name\":\"microsoft_docs_search\",\"impact\":\"read\"}]}" } },
+          { name = "agents-app-id", properties = { value = "11111111-2222-3333-4444-555555555555" } },
+          { name = "model-meta-gpt-5-4-mini", properties = { value = "{\"name\":\"gpt-5.4-mini\",\"backend_id\":\"b\",\"deployment\":\"gpt-5.4-mini\",\"kill_switch\":\"ks\",\"model\":\"gpt-5.4-mini\",\"version\":\"v\",\"format\":\"OpenAI\",\"capacity_tpm\":250000}" } },
+        ]
+      }
+    }
+  }
+
+  expect_failures = [var.foundry_user_assigned_identity_id]
 }
 
 run "rejects_incomplete_capability_host_configuration" {
@@ -220,8 +253,8 @@ run "resolves_content_safety_per_model" {
     error_message = "The AI Gateway connection belongs in the Foundry project of foundry_project_endpoint (shared-foundry), not one named after the folder (cs-fixture)."
   }
   assert {
-    condition     = strcontains(azurerm_api_management_api_policy.models.xml_content, "/accounts/aif-sbx-agents-bbf0o/projects/shared-foundry\" />") && azurerm_api_management_api.models.path == "models/cs-fixture"
-    error_message = "The identity check uses the endpoint's Foundry project; the model API keeps the repo project's name."
+    condition     = strcontains(azurerm_api_management_api_policy.models.xml_content, "/providers/Microsoft.ManagedIdentity/userAssignedIdentities/id-foundry-projects\" />") && azurerm_api_management_api.models.path == "models/cs-fixture"
+    error_message = "The identity check uses the user-assigned identity the projects run as; the model API keeps the repo project's name."
   }
 }
 
