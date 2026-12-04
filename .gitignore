@@ -21,3 +21,7 @@ postman/local.postman_environment.json
 
 # developer portal build (portal/build.sh)
 portal/.build/
+
+# managed-portal widget build
+portal/managed-widget/node_modules/
+portal/managed-widget/dist/
