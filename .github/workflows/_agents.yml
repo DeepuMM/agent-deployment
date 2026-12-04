@@ -140,3 +140,15 @@ jobs:
           environment: ${{ inputs.environment }}
       - name: Smoke test every agent through the gateway
         run: python scripts/agent_pipeline.py smoke ${{ inputs.project }}
+      # Agent registry POC (developer portal catalog): the project's registry file, as served now. Never fails a release.
+      - name: Agent registry file (developer portal POC)
+        id: registry
+        continue-on-error: true
+        run: python scripts/agent_registry.py build ${{ inputs.project }}
+      - if: ${{ steps.registry.outcome == 'success' }}
+        continue-on-error: true
+        uses: actions/upload-artifact@v4
+        with:
+          name: agent-registry-${{ inputs.project }}-${{ inputs.environment }}
+          path: .pipeline/registry/
+          overwrite: true
