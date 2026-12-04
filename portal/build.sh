@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Builds the self-hosted developer portal into portal/.build/upstream/dist/website:
+# Builds the self-hosted developer portal into portal/.build/upstream/dist/website (or $PORTAL_BUILD_DIR/dist/website):
 # Microsoft's release pinned in portal/upstream.json, plus this folder's overlay (apply_overlay.py), published against
 # one APIM instance (its pages, APIs and products are read through Azure Resource Manager with an ARM token).
 #
@@ -12,7 +12,7 @@ HERE="$(cd "$(dirname "$0")" && pwd)"
 : "${APIM_SUBSCRIPTION_ID:?}" "${APIM_RESOURCE_GROUP:?}" "${APIM_NAME:?}" "${AZURE_TENANT_ID:?}"
 REPO=$(python3 -c "import json;print(json.load(open('$HERE/upstream.json'))['repository'])")
 COMMIT=$(python3 -c "import json;print(json.load(open('$HERE/upstream.json'))['commit'])")
-WORK="$HERE/.build/upstream"
+WORK="${PORTAL_BUILD_DIR:-$HERE/.build/upstream}"   # PORTAL_BUILD_DIR: e.g. a Linux path when the repo is on a slow mount
 
 if [ ! -d "$WORK/.git" ]; then
   mkdir -p "$WORK" && git -C "$WORK" init -q && git -C "$WORK" remote add origin "$REPO"
