@@ -5,14 +5,6 @@ import { AgentPageContract } from "./agentPageContract";
 import { AgentPageModel } from "./agentPageModel";
 
 export class AgentPageModelBinder implements IModelBinder<AgentPageModel> {
-    public canHandleContract(contract: Contract): boolean {
-        return contract.type === widgetName;
-    }
-
-    public canHandleModel(model: unknown): boolean {
-        return model instanceof AgentPageModel;
-    }
-
     public async contractToModel(contract: AgentPageContract): Promise<AgentPageModel> {
         const model = new AgentPageModel();
         model.catalogUrl = contract.catalogUrl || defaultCatalogUrl;

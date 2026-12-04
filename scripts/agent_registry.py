@@ -3,8 +3,8 @@ registry on the developer portal").
 
   agent_registry.py build <project>       .pipeline/registry/projects/<project>.json and docs/<agent>.md
   agent_registry.py combine <folder>      <folder>/agents.json: every project file under <folder>/projects, one list
-  agent_registry.py publish <project>     uploads the project's file and docs to the registry container, then rewrites
-                                          agents.json there from every project file in it (REGISTRY_STORAGE_ACCOUNT)
+  agent_registry.py publish <project>     uploads the project's file and its agents' docs to the registry container
+                                          (REGISTRY_STORAGE_ACCOUNT); the registry API combines the projects on read
 
 `build` runs in agent-deploy's release job after `register`, so it describes what the gateway serves at that moment.
 Per agent it gathers, from places that already exist (nothing is typed by hand):
@@ -15,10 +15,11 @@ Per agent it gathers, from places that already exist (nothing is typed by hand):
   report link) and of its live evaluation;
 - the run: commit, run link, time.
 docs/<agent>.md is the agent's docs.md (the page body). Nothing secret is written: the files are read by every
-signed-in user of the portal. `combine` merges the projects' files into the one agents.json the widgets read.
+signed-in user of the portal. `combine` builds the combined list locally (a preview: the registry API combines the
+projects' files on read, the same way).
 `publish` puts the files where the portal's registry API reads them (a private blob container; the pipeline identity
-needs Storage Blob Data Contributor on it). Each project writes only its own file; agents.json is recombined from the
-container's project files, so releases of different projects don't overwrite each other's agents.
+needs Storage Blob Data Contributor on it). A release writes only its own project's file and its agents' docs: there
+is no shared file, so releases of different projects never overwrite each other (the API combines the projects).
 Needs the release job's environment (APIM_*, FOUNDRY_ACCOUNT, AGENTS_APP_ID) and Azure sign-in."""
 import datetime
 import glob
@@ -134,7 +135,6 @@ def _blob(method, name="", params=None, data=None, content_type=None):
 
 
 def publish(name):
-    import re
     path = os.path.join(OUT, "projects", f"{name}.json")
     if not os.path.exists(path):
         sys.exit(f"{path}: run build first")
@@ -143,15 +143,7 @@ def publish(name):
         with open(os.path.join(OUT, a["docs"]), "rb") as fh:
             _blob("PUT", a["docs"], data=fh.read(), content_type="text/markdown; charset=utf-8")
     _blob("PUT", f"projects/{name}.json", data=open(path, "rb").read(), content_type="application/json")
-    listing = _blob("GET", params={"restype": "container", "comp": "list", "prefix": "projects/"}).text
-    tmp = os.path.join(OUT, "published")
-    os.makedirs(os.path.join(tmp, "projects"), exist_ok=True)
-    for blob_name in re.findall(r"<Name>(projects/[^<]+\.json)</Name>", listing):
-        with open(os.path.join(tmp, blob_name), "wb") as fh:
-            fh.write(_blob("GET", blob_name).content)
-    combine(tmp)
-    _blob("PUT", "agents.json", data=open(os.path.join(tmp, "agents.json"), "rb").read(), content_type="application/json")
-    summary(f"Registry published: `projects/{name}.json`, its docs and `agents.json` in container "
+    summary(f"Registry published: `projects/{name}.json` and {len(doc['agents'])} agent docs in container "
             f"`{os.environ.get('REGISTRY_CONTAINER', 'registry')}` of `{env('REGISTRY_STORAGE_ACCOUNT')}`")
 
 

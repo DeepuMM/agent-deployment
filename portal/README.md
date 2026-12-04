@@ -10,15 +10,17 @@ results and its docs). Design and options: the doc *Agent registry on the develo
 agent-deploy (release job)                         portal workflow (when portal/** changes)
   register ─► agent_registry.py build/publish        build.sh: Microsoft's release + overlay ─► dist/website
                  │ projects/<project>.json,                     │
-                 │ docs/<agent>.md, agents.json                  ▼
+                 │ docs/<agent>.md                               ▼
                  ▼                                   Static Web App (Entra sign-in for the whole site)
    storage container "registry" (private) ◄── reads ── /api/* ─► registry API (Functions, managed identity)
                                                      pages, APIs, try-it ─► APIM (as the managed portal)
 ```
 
-- **Agent data never needs a portal rebuild.** Every agent-deploy release writes its project's file and docs to the
-  registry container and recombines `agents.json` there (`scripts/agent_registry.py publish`). The widgets read it
-  through the registry API at page load.
+- **Agent data never needs a portal rebuild, and no shared file.** Every agent-deploy release writes only its own
+  project's file (`projects/<project>.json`) and its agents' docs to the registry container
+  (`scripts/agent_registry.py publish`). The registry API combines the project files when a page asks for
+  `agents.json`, so a new agent needs nothing but its own folder in Git, and releases of different projects never
+  overwrite each other.
 - **The portal itself** is Microsoft's open-source portal at the release pinned in `upstream.json`, plus this
   folder's overlay, rebuilt only when this folder changes.
 - **No secrets in GitHub:** the build signs in to APIM through Azure Resource Manager with the pipeline's OIDC
@@ -36,7 +38,7 @@ agent-deploy (release job)                         portal workflow (when portal/
 | `apply_overlay.py` | copies the overlay into the checkout and registers the widget modules (fails if upstream moved the anchors) |
 | `build.sh` | checkout at the pinned commit, overlay, `npm ci`, publish against one APIM → `.build/upstream/dist/website` |
 | `site/staticwebapp.config.json` | whole site behind Entra sign-in (single tenant), `/api/*` for signed-in users only |
-| `registry-api/` | the registry API (Python Functions): `GET /api/registry/agents.json`, `GET /api/registry/docs/<agent>` |
+| `registry-api/` | the registry API (Python Functions): `GET /api/registry/agents.json` (the project files combined on read), `GET /api/registry/docs/<agent>` |
 | `infra/` | Terraform: registry storage, registry API (Flex Consumption), Static Web App (Standard), the link between them |
 | `setup_access.sh` | role assignments and the site's Entra sign-in (an owner and an Entra admin, once) |
 | `../scripts/agent_registry.py` | builds and publishes the registry files (agent-deploy's release job) |

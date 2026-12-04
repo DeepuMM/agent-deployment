@@ -1,20 +1,12 @@
-import { IWidgetHandler, IWidgetOrder } from "@paperbits/common/editing";
-import { defaultAgentPageUrl, widgetCategory, widgetDisplayName, widgetName } from "./constants";
+import { IWidgetHandler } from "@paperbits/common/editing";
+import { defaultAgentPageUrl } from "./constants";
 import { AgentCatalogModel } from "./agentCatalogModel";
 
-export class AgentCatalogHandlers implements IWidgetHandler {
-    public async getWidgetOrder(): Promise<IWidgetOrder> {
-        return {
-            name: widgetName,
-            category: widgetCategory,
-            requires: [],
-            displayName: widgetDisplayName,
-            iconClass: "widget-icon widget-icon-component",
-            createModel: async () => {
-                const model = new AgentCatalogModel();
-                model.agentPageUrl = defaultAgentPageUrl;
-                return model;
-            }
-        };
+/** Creates the widget's model when it is added to a page in the portal's editor. */
+export class AgentCatalogHandlers implements IWidgetHandler<AgentCatalogModel> {
+    public async getWidgetModel(): Promise<AgentCatalogModel> {
+        const model = new AgentCatalogModel();
+        model.agentPageUrl = defaultAgentPageUrl;
+        return model;
     }
 }
