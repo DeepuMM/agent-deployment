@@ -3,6 +3,7 @@ import template from "./agent-catalog-runtime.html";
 import { HttpClient } from "@paperbits/common/http";
 import { Component, OnMounted, Param, RuntimeComponent } from "@paperbits/common/ko/decorators";
 import { defaultAgentPageUrl, widgetRuntimeSelector } from "../../constants";
+import { ensureRegistryStyles } from "../../../registryStyles";
 import { Agent, RegistryClient } from "../../../registryClient";
 
 @RuntimeComponent({
@@ -64,6 +65,7 @@ export class AgentCatalogRuntime {
 
     @OnMounted()
     public async initialize(): Promise<void> {
+        ensureRegistryStyles();
         try {
             const registry = await new RegistryClient(this.httpClient).registry();
             this.agents(registry.agents);

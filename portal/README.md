@@ -40,6 +40,7 @@ agent-deploy (release job)                         portal workflow (when portal/
 | `site/staticwebapp.config.json` | whole site behind Entra sign-in (single tenant), `/api/*` for signed-in users only |
 | `registry-api/` | the registry API (Python Functions): `GET /api/registry/agents.json` (the project files combined on read), `GET /api/registry/docs/<agent>` |
 | `infra/` | Terraform: registry storage, registry API (Flex Consumption), Static Web App (Standard), the link between them |
+| `pages.py` | the two registry pages in APIM's portal content: `create`, `remove` (revert), `backup` |
 | `setup_access.sh` | role assignments and the site's Entra sign-in (an owner and an Entra admin, once) |
 | `../scripts/agent_registry.py` | builds and publishes the registry files (agent-deploy's release job) |
 | `../.github/workflows/portal.yml` | builds and deploys the site and the registry API |
@@ -68,13 +69,12 @@ kill-switch workflow (status), which today update the managed portal's pages but
 3. **GitHub variables** on `agent-dev`: `REGISTRY_STORAGE_ACCOUNT`, `PORTAL_REGISTRY_API`, `PORTAL_SITE_NAME`
    (the Terraform outputs).
 4. **Deploy:** run the portal workflow; run agent-deploy once (manual run) so every project publishes its file.
-5. **Pages** (once; the content lives in APIM): run the designer locally, add a page `/agents` with the
-   *Agent catalog* widget and a page `/agent` with the *Agent page* widget (category *Agent registry*), save, then
-   run the portal workflow again:
-   ```bash
-   APIM_...=... portal/build.sh            # once, for the checkout and npm packages
-   cd portal/.build/upstream && npm start  # the designer, signed in with your az login
-   ```
+5. **Pages** (once; the content lives in APIM and is shared with the managed portal):
+   `python portal/pages.py backup <file>` then `python portal/pages.py create` adds `/agents` (Agent catalog) and
+   `/agent` (Agent page), copying the layout of the portal's APIs page; then run the portal workflow. The managed
+   portal skips pages whose widgets it doesn't know (404 there), so they appear only on the self-hosted site; publish
+   it once to confirm. Revert: `python portal/pages.py remove` and publish both portals again. The pages can also be
+   placed by hand in the designer (`cd <build dir> && npm start`; category *Agent registry*).
 
 ## Open items (POC)
 

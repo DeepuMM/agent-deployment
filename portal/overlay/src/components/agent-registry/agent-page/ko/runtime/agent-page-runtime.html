@@ -9,7 +9,7 @@
     <!-- ko with: agent -->
     <h1 data-bind="text: display_name"></h1>
     <div class="agent-card-badges">
-        <span class="badge" data-bind="text: status, css: { 'badge-suspended': status === 'suspended' }"></span>
+        <span class="badge badge-status" data-bind="text: status, css: { 'badge-suspended': status === 'suspended' }"></span>
         <span class="badge" data-bind="text: project.display_name"></span>
         <span class="badge" data-bind="text: kind"></span>
         <!-- ko if: model --><span class="badge" data-bind="text: model"></span><!-- /ko -->
@@ -18,7 +18,7 @@
     <p data-bind="text: description"></p>
     <p class="text-muted">Owner: <span data-bind="text: owner"></span> · project owner: <span data-bind="text: project.owner"></span></p>
     <!-- ko if: status === 'suspended' -->
-    <p class="text-danger" role="status">Suspended: calls return <code>503 AI_ROUTE_SUSPENDED</code> until the agent is reactivated.</p>
+    <p class="agent-page-suspended" role="status">Suspended: calls return <code>503 AI_ROUTE_SUSPENDED</code> until the agent is reactivated.</p>
     <!-- /ko -->
 
     <h2>How to call it</h2>
@@ -29,12 +29,12 @@
 
     <h2>Get access</h2>
     <!-- ko with: invoke.gateway -->
-    <p><strong>Gateway token</strong> (scope <code data-bind="text: token_scope"></code>): your identity needs the app role
+    <p class="agent-page-panel"><strong>Gateway token</strong> (scope <code data-bind="text: token_scope"></code>): your identity needs the app role
         <code data-bind="text: role"></code> (or <code data-bind="text: any_of[1]"></code>) on the AI gateway's agent app.
         Granted by <span data-bind="text: granted_by"></span>.</p>
     <!-- /ko -->
     <!-- ko with: invoke.foundry -->
-    <p><strong>Foundry token</strong> (scope <code data-bind="text: token_scope"></code>): your identity needs
+    <p class="agent-page-panel"><strong>Foundry token</strong> (scope <code data-bind="text: token_scope"></code>): your identity needs
         <code data-bind="text: role"></code> on <span data-bind="text: scope"></span>.
         Granted by <span data-bind="text: granted_by"></span>.</p>
     <!-- /ko -->

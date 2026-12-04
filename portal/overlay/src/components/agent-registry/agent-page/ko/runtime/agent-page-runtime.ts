@@ -3,6 +3,7 @@ import template from "./agent-page-runtime.html";
 import { HttpClient } from "@paperbits/common/http";
 import { Component, OnMounted, Param, RuntimeComponent } from "@paperbits/common/ko/decorators";
 import { defaultCatalogUrl, widgetRuntimeSelector } from "../../constants";
+import { ensureRegistryStyles } from "../../../registryStyles";
 import { Agent, EvaluationRun, percent, RegistryClient } from "../../../registryClient";
 
 interface EvaluationView {
@@ -39,6 +40,7 @@ export class AgentPageRuntime {
 
     @OnMounted()
     public async initialize(): Promise<void> {
+        ensureRegistryStyles();
         const name = new URLSearchParams(window.location.search).get("name");
         try {
             if (!name) {
