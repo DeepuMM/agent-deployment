@@ -4,9 +4,9 @@ data "azurerm_resource_group" "this" {
 
 # ---------------------------------------------------------------- registry storage (private; Entra only, no keys)
 resource "azurerm_storage_account" "registry" {
-  name                            = "stagentreg${var.suffix}"
+  name                            = var.storage_account_name
   resource_group_name             = data.azurerm_resource_group.this.name
-  location                        = var.location
+  location                        = coalesce(var.location, data.azurerm_resource_group.this.location)
   account_tier                    = "Standard"
   account_replication_type        = "LRS"
   min_tls_version                 = "TLS1_2"

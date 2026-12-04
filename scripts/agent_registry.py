@@ -3,6 +3,8 @@ portal/managed-widget; it reads them through the gateway's agent-registry API).
 
   agent_registry.py build <project>       .pipeline/registry/projects/<project>.json and docs/<agent>.md
   agent_registry.py combine <folder>      <folder>/agents.json: every project file under <folder>/projects, one list
+  agent_registry.py refresh <project|agent>   build + publish, for a project or for the project of one agent
+                                          (kill-switch workflow, agent-eval); does nothing without REGISTRY_STORAGE_ACCOUNT
   agent_registry.py publish <project>     uploads the project's file and its agents' docs to the registry container
                                           (REGISTRY_STORAGE_ACCOUNT); the widget combines the projects when it loads
 
@@ -165,6 +167,25 @@ def combine(folder):
     print(f"wrote {path}: {len(out['agents'])} agent(s) from {len(docs)} project(s)")
 
 
+def project_of(name):
+    """The project folder of a project name or of an agent name (projects/<project>/agents/<agent>/)."""
+    from agent_pipeline import PROJECTS
+    if os.path.isdir(os.path.join(PROJECTS, name)):
+        return name
+    for path in glob.glob(os.path.join(PROJECTS, "*", "agents", name, "agent.yaml")):
+        return path.split(os.sep)[-4]
+    sys.exit(f"{name}: no such project or agent in this repository")
+
+
+def refresh(name):
+    if not os.environ.get("REGISTRY_STORAGE_ACCOUNT"):
+        print("REGISTRY_STORAGE_ACCOUNT not set: no agent registry in this environment, nothing to refresh")
+        return
+    project = project_of(name)
+    build(project)
+    publish(project)
+
+
 if __name__ == "__main__":
     if len(sys.argv) == 3 and sys.argv[1] == "build":
         build(sys.argv[2])
@@ -172,5 +193,7 @@ if __name__ == "__main__":
         combine(sys.argv[2])
     elif len(sys.argv) == 3 and sys.argv[1] == "publish":
         publish(sys.argv[2])
+    elif len(sys.argv) == 3 and sys.argv[1] == "refresh":
+        refresh(sys.argv[2])
     else:
         sys.exit(__doc__)

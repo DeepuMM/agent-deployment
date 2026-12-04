@@ -1,0 +1,63 @@
+# Agent registry in the developer portal: the registry storage, the gateway API agent-registry and the managed portal's
+# custom widget, page and menu item (portal/). Agent data is not deployed here: every agent-deploy release publishes its
+# project's registry file, and agent-eval and the kill-switch workflow refresh it. Unit: _registry.yml.
+#
+#   plan ─► dev ─► uat ─► prd
+#
+#   pull request          widget build and Terraform validation (no Azure)
+#   merge to main         dev, when portal/** changes
+#   release tag v*        dev, then uat and prd (each after its environment's approval)
+#   manual run            dev
+name: agent-registry
+
+on:
+  push:
+    # agent-registry-portal: TEMPORARY, to test this new workflow from its branch (a workflow that isn't on main yet
+    # can't be started by hand). Remove before merging.
+    branches: [main, agent-registry-portal]
+    tags: ["v*"]
+    paths: ["portal/**", ".github/workflows/agent-registry.yml", ".github/workflows/_registry.yml"]
+  pull_request:
+    paths: ["portal/**", ".github/workflows/agent-registry.yml", ".github/workflows/_registry.yml"]
+  workflow_dispatch:
+
+permissions:
+  id-token: write
+  contents: read
+
+concurrency:
+  group: agent-registry-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  plan:
+    runs-on: ubuntu-latest
+    outputs:
+      environments: ${{ steps.plan.outputs.environments }}
+    steps:
+      - id: plan
+        env:
+          PLATFORM_ENVIRONMENTS: ${{ vars.PLATFORM_ENVIRONMENTS }}
+        run: echo "environments=${PLATFORM_ENVIRONMENTS:-dev}" | tee -a "$GITHUB_OUTPUT"
+
+  dev:
+    needs: plan
+    if: ${{ contains(format(',{0},', needs.plan.outputs.environments), ',dev,') }}
+    uses: ./.github/workflows/_registry.yml
+    with:
+      environment: dev
+      plan_only: ${{ github.event_name == 'pull_request' }}
+
+  uat:
+    needs: [plan, dev]
+    if: ${{ !cancelled() && needs.dev.result == 'success' && github.ref_type == 'tag' && startsWith(github.ref_name, 'v') && contains(format(',{0},', needs.plan.outputs.environments), ',uat,') }}
+    uses: ./.github/workflows/_registry.yml
+    with:
+      environment: uat
+
+  prd:
+    needs: [plan, uat]
+    if: ${{ !cancelled() && needs.uat.result == 'success' && github.ref_type == 'tag' && startsWith(github.ref_name, 'v') && contains(format(',{0},', needs.plan.outputs.environments), ',prd,') }}
+    uses: ./.github/workflows/_registry.yml
+    with:
+      environment: prd

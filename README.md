@@ -10,7 +10,7 @@ routing, limits). See its README for the APIM structure, the policy fragments an
 
 ## Pipelines
 
-Four pipelines, one per kind of deployment, each its own GitHub Actions workflow and its own run. All sign in to
+Five pipelines, one per kind of deployment, each its own GitHub Actions workflow and its own run. All sign in to
 Azure with GitHub OIDC (no secrets).
 
 | Pipeline | Deploys | Unit (one item, one environment) | GitHub environment | Terraform state |
@@ -19,6 +19,7 @@ Azure with GitHub OIDC (no secrets).
 | **use-case-onboarding** | each project whose `project.yaml` changed: the Foundry project, its model API (limits, content safety), its allocation, the AI Gateway connection, a connection per tool in `tools.use`; then a temporary agent answers through each model, another identity is refused, and the Developer Portal is published | `_project.yml` | `model-<env>` | `ai-gateway-model-access-<project>-<env>.tfstate` |
 | **agent-deploy** | each project with agent changes: validate; new Foundry versions for changed agents (hosted: image built in the environment's registry); **evaluation gate** (every evaluator at `min_pass_rate`, else the gateway keeps the previous version); **approval** of the new versions with their scores (environment `agent-<env>-release`); register the agent API `ai/<project>` pinned to the evaluated versions, kill switches (a released version re-enables its agent), each agent's registry entry `agent-meta-<agent>` (who may invoke it), product (and lists the agent roles callers need); Developer Portal; smoke tests through the gateway with each agent's access checks (and the wrong credentials refused) | `_agents.yml` | `agent-<env>`, `agent-<env>-release` (approval) | none (APIM and Foundry are the record) |
 | **skills-release** | each project whose skills or toolboxes changed: validate, security scan, script tests; changed skills published as new versions (not the default) and tested through a candidate toolbox version; **approval** with the release plan (environment `agent-<env>-release`); the candidates become the defaults; integrity check (Foundry serves exactly what Git has). Also rollback and a daily integrity check. See [Skills (PromptOps)](#skills-promptops) | `_skills.yml` | `agent-<env>`, `agent-<env>-release` (approval) | none (Foundry is the record) |
+| **agent-registry** | the agent registry in the developer portal: its storage (Terraform, `portal/infra`), the read-only gateway API `agent-registry` (signed-in portal users only), the managed portal's custom widget `cw-agent-registry`, its page `/agent-registry` and the "Agent registry" menu item, then a portal publish. Agent data isn't deployed here: agent-deploy publishes it on every release. See [Agent registry in the developer portal](#agent-registry-in-the-developer-portal) | `_registry.yml` | `agent-<env>` | `agent-registry-<env>.tfstate` |
 | `ci` | checks on every pull request and merge, no Azure: every definition valid (skills: also the security scan and script tests), hosted agents compile, Terraform plan tests | — | — | — |
 
 Every pipeline has the same shape: `plan ─► (wait ─►) dev ─► uat ─► prd`, one box per tool or project in each stage.
@@ -31,8 +32,9 @@ Every pipeline has the same shape: `plan ─► (wait ─►) dev ─► uat ─
   skills-release.yml         plan ─► dev ─► uat ─► prd                         (dev / release skills proj-default)
   agent-eval.yml             nightly and on evaluation changes: evaluation report of the served versions
   kill-switch.yml            manual: suspend or reactivate an agent or tool on the gateway, or list the switches
+  agent-registry.yml         plan ─► dev ─► uat ─► prd                         (dev / deploy agent registry)
   ci.yml
-  _tool.yml, _project.yml, _agents.yml, _skills.yml     the units (shared templates)
+  _tool.yml, _project.yml, _agents.yml, _skills.yml, _registry.yml     the units (shared templates)
 .github/actions/setup, tf-init             shared steps (Python, Terraform, Azure sign-in, state backend)
 ```
 
@@ -45,6 +47,10 @@ Every pipeline has the same shape: `plan ─► (wait ─►) dev ─► uat ─
 | release tag `v*` | everything: dev, then uat, then prd | everything: dev, uat, prd | everything: dev, uat, prd | every project with skills: dev, uat, prd |
 | manual run | everything, dev | everything, dev | everything, dev | release (every project with skills, or one), rollback, or check; dev |
 | schedule | — | — | — | daily integrity check, dev (from `main` only) |
+
+**agent-registry**: pull request: the widget build and Terraform validation (no Azure); merge to `main`: dev, when
+`portal/**` changes; release tag `v*`: dev, then uat and prd; manual run: dev. Agent data reaches the registry from
+agent-deploy (every release), agent-eval (every run: the scores) and the kill-switch workflow (an agent's status).
 
 `plan` (`scripts/pipeline_plan.py`) lists, per environment, what to deploy: every stage the platform offers
 (`PLATFORM_ENVIRONMENTS`), minus any a project leaves out with `environments:` in its `project.yaml`.
@@ -195,6 +201,7 @@ set, written by `scripts/set_github_environment.sh <env> KEY=VALUE ...`:
 | `TF_STATE_RESOURCE_GROUP`, `TF_STATE_STORAGE_ACCOUNT`, `TF_STATE_CONTAINER` | Terraform state | `stscbxtf3471ad5a` / `tfstate` |
 | `PORTAL_ANONYMOUS` | `true`: products visible in the portal without sign-in | `false` |
 | `ACR_NAME` (`agent-<env>`) | container registry for hosted agents' images | `acrscbx3471ad` |
+| `REGISTRY_STORAGE_ACCOUNT` (`agent-<env>`) | agent registry storage: agent-deploy publishes each project's registry file there; the developer portal's Agent registry widget reads it through the gateway. Created by the agent-registry pipeline (`portal/infra`); unset: no registry in that environment | `stagentreg3471ad` |
 | `AGENTS_APP_ID` | client ID of the gateway's agent app (Entra; ai-gateway `scripts/setup_agents_app.py`): agent roles, callers' token scope `<AGENTS_APP_ID>/.default` | `AI Gateway Agents (dev)` |
 
 Repository variable (not per environment): **`PLATFORM_ENVIRONMENTS`**, the stages the platform offers, in promotion
@@ -213,10 +220,16 @@ The pipeline identity (one per environment) needs:
 |---|---|---|
 | **Foundry Project Manager** (or Contributor) | the agent Foundry account | create the Foundry project and its connections (onboarding; temporary connection in tool tests) |
 | **Foundry User** | the agent Foundry account | agent versions, evaluation runs, the smoke-test agent (onboarding, tool tests, agents); skill and toolbox versions, their defaults, the toolbox MCP endpoints (skills-release) |
-| **API Management Service Contributor** | the APIM instance | model, tool and agent APIs, named values, products, portal |
+| **API Management Service Contributor** | the APIM instance | model, tool and agent APIs, named values, products, portal (also the agent registry widget, its page and menu item) |
 | Role **`agents.all`** | the gateway's agent app (Entra) | smoke tests call every agent. Assigned once per environment by ai-gateway `scripts/setup_agents_app.py`. The pipeline has **no Entra rights**: agent roles are created by an owner of the agent app (`roles`, below) |
-| **Storage Blob Data Contributor** | the Terraform state container | onboarding and tool state |
+| **Storage Blob Data Contributor** | the Terraform state container | onboarding, tool and agent registry state |
+| **Contributor** | the gateway's resource group | the agent registry storage account (agent-registry pipeline, `portal/infra`) |
+| **Storage Blob Data Contributor** | the agent registry container (`<REGISTRY_STORAGE_ACCOUNT>/registry`) | agent-deploy, agent-eval and kill-switch write the registry files. Granted once by an owner: `portal/setup_access.sh` |
 | Federated credential | the identity, trusting `repo:<owner>@<id>/agent-deployment@<id>:environment:<env>` | GitHub OIDC sign-in |
+
+APIM's managed identity also needs **Storage Blob Data Reader** on the agent registry container (the gateway's
+`agent-registry` API reads the files for the developer portal's widget); `portal/setup_access.sh` grants both registry
+roles, and the agent-registry pipeline stops with that command when one is missing.
 
 Set up by the gateway repository, not here: APIM's managed identity (system-assigned, or the user-assigned one in the gateway's `APIM_IDENTITY_CLIENT_ID`) has **Foundry User** on the agent account (so the
 gateway can call the agents) and the custom role **Foundry Agent User Identity Impersonation** there (so it can pass
@@ -267,8 +280,10 @@ gateway repository's files, and stops with a clear message if the gateway isn't 
 | `scripts/model_smoke.py` | onboarding smoke test (`access`) |
 | `scripts/tool_smoke.py` | tool tests for `tool-deploy` (auth guard, owner's tests, misuse tests) |
 | `tool-deploy/terraform` | tool deployment stack (state `tool-<project>-<tool>-<env>.tfstate`) |
-| `.github/workflows/` | `tool-deploy.yml`, `use-case-onboarding.yml`, `agent-deploy.yml`, `skills-release.yml`, `agent-eval.yml`, `kill-switch.yml`, `ci.yml`, and the units `_tool`, `_project`, `_agents`, `_skills` |
+| `.github/workflows/` | `tool-deploy.yml`, `use-case-onboarding.yml`, `agent-deploy.yml`, `skills-release.yml`, `agent-registry.yml`, `agent-eval.yml`, `kill-switch.yml`, `ci.yml`, and the units `_tool`, `_project`, `_agents`, `_skills`, `_registry` |
 | `scripts/kill_switch.py` | the kill-switch workflow: `status`, `suspend`, `activate` |
+| `scripts/agent_registry.py` | the agent registry files: `build`, `publish`, `refresh` (agent-deploy, agent-eval, kill-switch) |
+| `portal/` | the agent registry in the developer portal: `managed-widget/` (custom widget, gateway API `registry_api.py`, page and menu `page.py`), `infra/` (storage), `setup_access.sh`; see [portal/README.md](portal/README.md) |
 | `.github/actions/` | shared steps: `setup` (Python, Terraform, Azure sign-in), `tf-init` (state backend) |
 | `scripts/pipeline_plan.py`, `scripts/wait_for_runs.py` | what each pipeline deploys per environment; the order between the pipelines |
 | `scripts/platform_env.py`, `scripts/set_github_environment.sh` | the environment from GitHub variables; setting them |
@@ -967,6 +982,26 @@ gateway serves. The entry is rewritten on every release, so it follows `agent.ya
 is created (a change of `access` alone). The same information is on the agent's Developer Portal page, and the
 release summary lists each agent's role. The pipeline records the roles; it doesn't grant them (no Entra rights).
 
+### Agent registry in the developer portal
+
+The developer portal has an **Agent registry** page (main menu, after APIs and Products): a catalog of every agent,
+searchable and filterable by project, owner, model and status, and per agent what it does, how to call it, **who may
+call it and the role to ask for**, its tools, limits, the version served, Active or Suspended, its latest evaluation
+scores and its docs. It is a **custom widget** of the managed portal (classic tiers) reading the agents' registry files
+through the gateway; only users signed in to the portal see it. Details: [portal/README.md](portal/README.md).
+
+| When | What happens | Pipeline |
+|---|---|---|
+| an agent release | its project's registry file (`projects/<project>.json`: every agent of the project, as the gateway serves it) and its agents' docs are written to the registry storage. Nothing else: no portal publish, no widget deploy | agent-deploy (release job, after the smoke test; never fails a release) |
+| every agent-eval run | the project's file again, with the new scores | agent-eval |
+| suspend or activate an agent | its project's file again, with the new status | kill-switch |
+| a change under `portal/` | the storage, the gateway API, the widget, the page and menu item, and a portal publish | agent-registry |
+
+A new agent needs only its own folder in Git: its release adds it to its project's file, and the widget combines the
+project files when the page opens. The registry holds no keys or secrets (it is visible to every signed-in portal
+user). Setting it up in an environment: `portal/README.md` (storage name `REGISTRY_STORAGE_ACCOUNT`, the two role
+assignments of `portal/setup_access.sh`, then the agent-registry pipeline).
+
 ### The agent app and its roles
 
 One Entra app per environment, **AI Gateway Agents (`<env>`)** (client ID in `AGENTS_APP_ID`; URI
@@ -1261,7 +1296,8 @@ Actions > **kill-switch** > Run workflow:
 | `status` | the table of every `ks-*` switch in that APIM: this repository's (`ks-agent-*`, `ks-tool-*`) and the gateway's (`ks-model-*`, `ks-gateway-all`, read only here) |
 
 Each change's summary records the switch, before → after, who ran it and the reason, the portal pages it updated,
-then the full status table. Running `suspend` or `activate` on a switch already in that state changes nothing but
+then the full status table. For an agent, the workflow also refreshes its project's file in the agent registry, so the
+developer portal's Agent registry shows the new status. Running `suspend` or `activate` on a switch already in that state changes nothing but
 adds the status line to the pages if it is missing. Tool switches (`ks-tool-*`) change no portal page: tool pages
 are managed by tool-deploy's Terraform. A suspended agent is also re-enabled by agent-deploy when a new version of it
 is released (see [Version served and stopping an agent](#version-served-and-stopping-an-agent)).

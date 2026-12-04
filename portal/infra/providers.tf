@@ -1,6 +1,6 @@
 # Agent registry storage: the files agent-deploy publishes and the gateway's agent-registry API reads (managed portal widget).
-# Applied with Contributor on the resource group; the role assignments are portal/setup_access.sh (an owner). E.g.
-#   terraform -chdir=portal/infra init -backend-config=... && terraform -chdir=portal/infra apply -var-file=dev.tfvars
+# Applied by the agent-registry workflow (_registry.yml; state agent-registry-<env>.tfstate) with Contributor on the
+# resource group; the role assignments are portal/setup_access.sh (an owner, once).
 terraform {
   required_version = ">= 1.9"
   required_providers {

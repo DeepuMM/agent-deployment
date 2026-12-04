@@ -81,6 +81,10 @@ jobs:
       APIM_NAME: ${{ vars.APIM_NAME }}
       FOUNDRY_ACCOUNT: ${{ vars.FOUNDRY_ACCOUNT }}
       TELEMETRY_WORKSPACE_ID: ${{ vars.TELEMETRY_WORKSPACE_ID }}   # App Insights' workspace: custom evaluators reading telemetry
+      AGENTS_APP_ID: ${{ vars.AGENTS_APP_ID }}                     # agent registry: who may invoke each agent
+      PLATFORM_ENVIRONMENTS: ${{ vars.PLATFORM_ENVIRONMENTS }}
+      PLATFORM_ENVIRONMENT: dev
+      REGISTRY_STORAGE_ACCOUNT: ${{ vars.REGISTRY_STORAGE_ACCOUNT }}   # agent registry storage (portal/infra)
     steps:
       - uses: actions/checkout@v4
       - uses: ./.github/actions/setup
@@ -94,3 +98,8 @@ jobs:
           project: ${{ matrix.project }}
           agent: ${{ inputs.agent }}
           environment: dev
+      # The developer portal's agent registry shows the latest scores: refreshed even when the report failed (a drop).
+      - name: Refresh the project's agent registry file
+        if: ${{ always() && vars.REGISTRY_STORAGE_ACCOUNT != '' }}
+        continue-on-error: true
+        run: python scripts/agent_registry.py refresh ${{ matrix.project }}

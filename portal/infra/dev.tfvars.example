@@ -1,4 +1,4 @@
-subscription_id       = "<subscription>"
-resource_group_name   = "az-rg-tst-model-npr-01"
-location              = "eastus2"
-suffix                = "3471ad"
+# Locally; the agent-registry workflow sets these as TF_VAR_* from the GitHub environment's variables.
+subscription_id      = "<AZURE_SUBSCRIPTION_ID>"
+resource_group_name  = "<APIM_RESOURCE_GROUP>"
+storage_account_name = "<REGISTRY_STORAGE_ACCOUNT>"

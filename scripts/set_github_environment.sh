@@ -15,6 +15,9 @@
 #   [PORTAL_ANONYMOUS=false]
 #   [ACR_NAME]                                  container registry for hosted agents' images (name, not login server)
 #   AGENTS_APP_ID                               the gateway's agent app (ai-gateway: scripts/setup_agents_app.py)
+#   [REGISTRY_STORAGE_ACCOUNT]                  agent registry storage (portal/infra; the agent-registry workflow creates
+#                                               it): agent-deploy publishes each project's registry file there, the
+#                                               developer portal's Agent registry widget reads it through the gateway
 set -euo pipefail
 env_name=${1:?usage: set_github_environment.sh <env> KEY=VALUE ...}; shift
 required=(AZURE_TENANT_ID AZURE_SUBSCRIPTION_ID APIM_SUBSCRIPTION_ID APIM_RESOURCE_GROUP APIM_NAME

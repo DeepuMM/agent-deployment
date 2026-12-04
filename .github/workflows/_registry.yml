@@ -1,0 +1,113 @@
+# Unit: the agent registry in ONE environment (called by the agent-registry pipeline): the registry storage
+# (Terraform, portal/infra), the gateway API agent-registry, the developer portal's custom widget cw-agent-registry,
+# its page /agent-registry and the "Agent registry" menu item, then a portal publish. Agent data is not deployed here:
+# agent-deploy publishes each project's registry file on every release (scripts/agent_registry.py).
+#
+#   plan_only (pull request)   widget build and Terraform validation, no Azure
+#   otherwise                  storage, access check, API, widget, page and menu, portal publish
+name: _registry
+
+on:
+  workflow_call:
+    inputs:
+      environment: {type: string, required: true}
+      plan_only: {type: boolean, default: false}
+
+permissions:
+  id-token: write
+  contents: read
+
+jobs:
+  registry:
+    name: ${{ inputs.plan_only && 'check' || 'deploy' }} agent registry (${{ inputs.environment }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    environment: agent-${{ inputs.environment }}
+    concurrency:
+      group: agent-registry-${{ inputs.environment }}
+      cancel-in-progress: false
+    env:   # variables of the GitHub environment agent-<env>
+      AZURE_SUBSCRIPTION_ID: ${{ vars.AZURE_SUBSCRIPTION_ID }}
+      APIM_SUBSCRIPTION_ID: ${{ vars.APIM_SUBSCRIPTION_ID }}
+      APIM_RESOURCE_GROUP: ${{ vars.APIM_RESOURCE_GROUP }}
+      APIM_NAME: ${{ vars.APIM_NAME }}
+      REGISTRY_STORAGE_ACCOUNT: ${{ vars.REGISTRY_STORAGE_ACCOUNT }}   # the agent registry storage (portal/infra)
+      TF_VAR_subscription_id: ${{ vars.AZURE_SUBSCRIPTION_ID }}
+      TF_VAR_resource_group_name: ${{ vars.APIM_RESOURCE_GROUP }}
+      TF_VAR_storage_account_name: ${{ vars.REGISTRY_STORAGE_ACCOUNT }}
+      ARM_USE_OIDC: "true"   # Terraform and its state backend sign in like the job (GitHub OIDC)
+      ARM_USE_AZUREAD: "true"
+      ARM_CLIENT_ID: ${{ vars.AZURE_CLIENT_ID }}
+      ARM_TENANT_ID: ${{ vars.AZURE_TENANT_ID }}
+      ARM_SUBSCRIPTION_ID: ${{ vars.AZURE_SUBSCRIPTION_ID }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: ./.github/actions/setup
+        with:
+          terraform: "true"
+          azure-client-id: ${{ !inputs.plan_only && vars.AZURE_CLIENT_ID || '' }}
+          azure-tenant-id: ${{ vars.AZURE_TENANT_ID }}
+          azure-subscription-id: ${{ vars.AZURE_SUBSCRIPTION_ID }}
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+      - name: Build the widget
+        working-directory: portal/managed-widget
+        run: npm ci --no-audit --no-fund && npm run build
+
+      - name: Terraform format and validation (no Azure)
+        if: ${{ inputs.plan_only }}
+        run: |
+          terraform -chdir=portal/infra fmt -check -recursive
+          terraform -chdir=portal/infra init -backend=false -input=false >/dev/null
+          terraform -chdir=portal/infra validate
+
+      - name: The environment has a registry storage name
+        if: ${{ !inputs.plan_only }}
+        run: |
+          [ -n "$REGISTRY_STORAGE_ACCOUNT" ] || { echo "::error::Set the GitHub variable REGISTRY_STORAGE_ACCOUNT on agent-${{ inputs.environment }} (README: Agent registry in the developer portal)"; exit 1; }
+      - if: ${{ !inputs.plan_only }}
+        uses: ./.github/actions/tf-init
+        with:
+          stack: portal/infra
+          key: agent-registry-${{ inputs.environment }}.tfstate
+          resource-group: ${{ vars.TF_STATE_RESOURCE_GROUP }}
+          storage-account: ${{ vars.TF_STATE_STORAGE_ACCOUNT }}
+          container: ${{ vars.TF_STATE_CONTAINER }}
+      - name: Registry storage (Terraform)
+        if: ${{ !inputs.plan_only }}
+        run: |
+          terraform -chdir=portal/infra plan -input=false -out=tfplan -no-color | tee plan.txt
+          { echo "### Agent registry storage (${{ inputs.environment }})"; echo '```'; grep -E "^Plan:|No changes" plan.txt; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
+          terraform -chdir=portal/infra apply -input=false -no-color tfplan
+
+      - name: Access to the registry container (granted once by an owner)
+        if: ${{ !inputs.plan_only }}
+        run: |
+          scope="$(az storage account show -n "$REGISTRY_STORAGE_ACCOUNT" -g "$APIM_RESOURCE_GROUP" --query id -o tsv)/blobServices/default/containers/registry"
+          token=$(az account get-access-token --resource https://management.azure.com/ --query accessToken -o tsv)
+          me=$(python3 -c "import base64,json,sys;p=sys.argv[1].split('.')[1];print(json.loads(base64.urlsafe_b64decode(p+'='*(-len(p)%4)))['oid'])" "$token")
+          apim=$(az apim show -n "$APIM_NAME" -g "$APIM_RESOURCE_GROUP" --query identity.principalId -o tsv)
+          has() { az role assignment list --scope "$scope" --assignee "$1" --include-inherited --query "[?roleDefinitionName=='$2'] | length(@)" -o tsv; }
+          missing=""
+          [ "$(has "$me" "Storage Blob Data Contributor")" != "0" ] || missing="$missing pipeline:write"
+          [ "$(has "$apim" "Storage Blob Data Reader")" != "0" ] || missing="$missing APIM:read"
+          if [ -n "$missing" ]; then
+            echo "::error::Missing on $scope:$missing. An owner runs once: portal/setup_access.sh $APIM_RESOURCE_GROUP $REGISTRY_STORAGE_ACCOUNT <pipeline identity name> $APIM_NAME"
+            exit 1
+          fi
+          echo "pipeline can write and APIM can read the registry container"
+
+      - name: Gateway API agent-registry (signed-in portal users only)
+        if: ${{ !inputs.plan_only }}
+        run: python portal/managed-widget/registry_api.py create
+      - name: Custom widget cw-agent-registry (to the developer portal's storage)
+        if: ${{ !inputs.plan_only }}
+        working-directory: portal/managed-widget
+        run: ARM_ACCESS_TOKEN=$(az account get-access-token --resource https://management.azure.com/ --query accessToken -o tsv) node deploy.js
+      - name: Page /agent-registry and its menu item, then publish the portal
+        if: ${{ !inputs.plan_only }}
+        run: |
+          python portal/managed-widget/page.py create
+          python portal/managed-widget/page.py publish
+          echo "### Agent registry: https://$APIM_NAME.developer.azure-api.net/agent-registry (signed-in portal users)" >> "$GITHUB_STEP_SUMMARY"
