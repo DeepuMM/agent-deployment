@@ -8,12 +8,17 @@ A kill switch is an APIM named value that the gateway policy reads on every requ
 operation; callers get 503 AI_ROUTE_SUSPENDED) and ks-tool-<project>-<tool> (the tool's API). The change applies at
 once, with no deployment. The name is typed by hand: the run fails if this APIM has no such named value. Model and
 gateway switches (ks-model-*, ks-gateway-*) belong to the ai-gateway repository and are refused here.
+An agent's Developer Portal pages show its state: suspend and activate rewrite the status line at the top of each of
+its operation pages ("Suspended since ... (reason)" or "Active since ... (reason)") and republish the portal. Tool
+pages are Terraform's (tool-deploy) and are left as they are. A release by agent-deploy re-enables the agents it
+switches to a new version (agent_pipeline.py register).
 Needs the job's Azure sign-in and APIM_SUBSCRIPTION_ID, APIM_RESOURCE_GROUP, APIM_NAME."""
 import os
 import sys
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from agent_pipeline import arm, env, summary  # noqa: E402
+from agent_pipeline import (METHODS, arm, env, note_for, page_note, publish_portal, status_note, summary,  # noqa: E402
+                            utc_now, with_note)
 
 OWNED = ("ks-agent-", "ks-tool-")             # this repository's switches
 STATES = {"suspend": "suspended", "activate": "active"}
@@ -31,6 +36,38 @@ def status():
     summary(f"### Kill switches in `{env('APIM_NAME')}`\n\n| Switch | State | Owned by |\n|---|---|---|\n{rows}")
 
 
+def agent_pages(agent):
+    """The agent's operation pages: (API, operation, description) in the project APIs agent-deploy registers."""
+    apis = arm("GET", "apis", params={"$filter": "startswith(name,'project-')", "$top": "1000"}).json().get("value", [])
+    pages = []
+    for api in apis:
+        for m in METHODS:
+            op = f"{agent}-{m.lower()}"
+            r = arm("GET", f"apis/{api['name']}/operations/{op}", ok=(200, 404))
+            if r.status_code == 200:
+                pages.append((api["name"], op, (r.json().get("properties") or {}).get("description") or ""))
+    return pages
+
+
+def mark_pages(agent, state, reason, changed_now):
+    """Writes the status line on the agent's pages and republishes the portal if any page changed. A new, dated line
+    when the switch changed in this run; otherwise the existing line is kept if it already says `state`."""
+    pages, written = agent_pages(agent), 0
+    for api, op, desc in pages:
+        note = status_note(state, utc_now(), reason) if changed_now else note_for(state, page_note(api, op))
+        new = with_note(desc, note)
+        if new != desc:
+            arm("PATCH", f"apis/{api}/operations/{op}", {"properties": {"description": new}})
+            written += 1
+    if not pages:
+        summary(f"Developer Portal: `{agent}` has no pages on this gateway (not released by agent-deploy here)")
+        return
+    if written:
+        publish_portal(f"kill switch {agent} {state}")
+    summary(f"Developer Portal: `{agent}` pages show **{state}** ({written} of {len(pages)} page(s) updated"
+            + ("; portal republished" if written else "") + ")")
+
+
 def change(action, name, reason):
     if not name.startswith(OWNED):
         sys.exit(f"{name}: only this repository's switches ({', '.join(p + '*' for p in OWNED)}) can be changed here; "
@@ -43,16 +80,18 @@ def change(action, name, reason):
     before, want = r.json()["properties"].get("value"), STATES[action]
     if before == want:
         summary(f"`{name}` in `{env('APIM_NAME')}` is already **{want}**; nothing changed. Reason given: {reason}")
-        return
-    arm("PATCH", f"namedValues/{name}", {"properties": {"value": want}})
-    after = arm("GET", f"namedValues/{name}").json()["properties"].get("value")
-    if after != want:
-        sys.exit(f"{name}: still {after} after the change")
-    who = os.environ.get("GITHUB_ACTOR", "local")
-    summary(f"### Kill switch `{name}`: {before} → **{after}**\n\n| | |\n|---|---|\n| APIM | `{env('APIM_NAME')}` |\n"
-            f"| Environment | {os.environ.get('PLATFORM_ENVIRONMENT', '-')} |\n| By | {who} |\n| Reason | {reason} |\n\n"
-            + ("Callers now get `503 AI_ROUTE_SUSPENDED`; nothing else changes (the agent, its versions and its "
-               "access stay as they are)." if want == "suspended" else "Callers reach it again."))
+    else:
+        arm("PATCH", f"namedValues/{name}", {"properties": {"value": want}})
+        after = arm("GET", f"namedValues/{name}").json()["properties"].get("value")
+        if after != want:
+            sys.exit(f"{name}: still {after} after the change")
+        who = os.environ.get("GITHUB_ACTOR", "local")
+        summary(f"### Kill switch `{name}`: {before} → **{after}**\n\n| | |\n|---|---|\n| APIM | `{env('APIM_NAME')}` |\n"
+                f"| Environment | {os.environ.get('PLATFORM_ENVIRONMENT', '-')} |\n| By | {who} |\n| Reason | {reason} |\n\n"
+                + ("Callers now get `503 AI_ROUTE_SUSPENDED`; nothing else changes (the agent, its versions and its "
+                   "access stay as they are)." if want == "suspended" else "Callers reach it again."))
+    if name.startswith("ks-agent-"):   # the switch is already changed: the portal only reflects it
+        mark_pages(name[len("ks-agent-"):], want, reason, changed_now=before != want)
 
 
 if __name__ == "__main__":

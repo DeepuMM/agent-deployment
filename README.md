@@ -17,7 +17,7 @@ Azure with GitHub OIDC (no secrets).
 |---|---|---|---|---|
 | **tool-deploy** | each changed project-owned tool on the gateway (API `tools/<project>/<tool>/mcp`, access per calling agent (role `tool.<project>.<tool>`), `shared_with`, kill switch, registry entry), then the tool tests: another identity refused, the owner's tests and misuse tests. See [Tools](#tools-project-owned-mcp-servers) | `_tool.yml` | `model-<env>` | `tool-<project>-<tool>-<env>.tfstate` |
 | **use-case-onboarding** | each project whose `project.yaml` changed: the Foundry project, its model API (limits, content safety), its allocation, the AI Gateway connection, a connection per tool in `tools.use`; then a temporary agent answers through each model, another identity is refused, and the Developer Portal is published | `_project.yml` | `model-<env>` | `ai-gateway-model-access-<project>-<env>.tfstate` |
-| **agent-deploy** | each project with agent changes: validate; new Foundry versions for changed agents (hosted: image built in the environment's registry); **evaluation gate** (every evaluator at `min_pass_rate`, else the gateway keeps the previous version); **approval** of the new versions with their scores (environment `agent-<env>-release`); register the agent API `ai/<project>` pinned to the evaluated versions, kill switches, product (and lists the agent roles callers need); Developer Portal; smoke tests through the gateway with each agent's access checks (and the wrong credentials refused) | `_agents.yml` | `agent-<env>`, `agent-<env>-release` (approval) | none (APIM and Foundry are the record) |
+| **agent-deploy** | each project with agent changes: validate; new Foundry versions for changed agents (hosted: image built in the environment's registry); **evaluation gate** (every evaluator at `min_pass_rate`, else the gateway keeps the previous version); **approval** of the new versions with their scores (environment `agent-<env>-release`); register the agent API `ai/<project>` pinned to the evaluated versions, kill switches (a released version re-enables its agent), each agent's registry entry `agent-meta-<agent>` (who may invoke it), product (and lists the agent roles callers need); Developer Portal; smoke tests through the gateway with each agent's access checks (and the wrong credentials refused) | `_agents.yml` | `agent-<env>`, `agent-<env>-release` (approval) | none (APIM and Foundry are the record) |
 | **skills-release** | each project whose skills or toolboxes changed: validate, security scan, script tests; changed skills published as new versions (not the default) and tested through a candidate toolbox version; **approval** with the release plan (environment `agent-<env>-release`); the candidates become the defaults; integrity check (Foundry serves exactly what Git has). Also rollback and a daily integrity check. See [Skills (PromptOps)](#skills-promptops) | `_skills.yml` | `agent-<env>`, `agent-<env>-release` (approval) | none (Foundry is the record) |
 | `ci` | checks on every pull request and merge, no Azure: every definition valid (skills: also the security scan and script tests), hosted agents compile, Terraform plan tests | — | — | — |
 
@@ -943,6 +943,30 @@ Listing `foundry` gives callers a Foundry role on the project; until the Foundry
 the gateway (private network), such a role also works against Foundry directly, without the gateway's version pinning,
 limits and kill switches. Prefer `[gateway]` unless the agent must run as the caller.
 
+### Agent registry entry (who may invoke an agent)
+
+On every release, agent-deploy writes each agent's registry entry on the gateway: the APIM named value
+**`agent-meta-<agent>`** (tag `agent-meta`), the agents' counterpart of the tools' `tool-meta-<project>-<tool>`. It is
+the machine-readable record of what the agent is and **who may invoke it**, per access mode:
+
+```json
+{"project": "proj-default", "name": "expense-claim-agent", "owner": "finance-platform-team",
+ "display_name": "Expense claim checker", "description": "...", "kind": "hosted", "version": "4",
+ "endpoint": "https://<apim>.azure-api.net/ai/proj-default/expense-claim-agent", "access": "gateway",
+ "invoke": {"gateway": {"role": "agent.proj-default.expense-claim-agent",
+                        "any_of": ["agent.proj-default.expense-claim-agent", "agent.proj-default.all"],
+                        "app_id": "<AGENTS_APP_ID>", "token_scope": "<AGENTS_APP_ID>/.default",
+                        "granted_by": "an owner of the AI gateway's agent app (README: Grant access)"}},
+ "kill_switch": "ks-agent-expense-claim-agent"}
+```
+
+`invoke` has a `gateway` entry (the app role on the gateway's agent app) when `access` lists `gateway`, and a
+`foundry` entry (`Foundry Agent Consumer` on the agent's Foundry project, granted by a project owner) when it lists
+`foundry`; an agent with `[gateway, foundry]` has both, and either one is enough. `version` is the version the
+gateway serves. The entry is rewritten on every release, so it follows `agent.yaml` even when no new agent version
+is created (a change of `access` alone). The same information is on the agent's Developer Portal page, and the
+release summary lists each agent's role. The pipeline records the roles; it doesn't grant them (no Entra rights).
+
 ### The agent app and its roles
 
 One Entra app per environment, **AI Gateway Agents (`<env>`)** (client ID in `AGENTS_APP_ID`; URI
@@ -1209,8 +1233,14 @@ Rules across repositories:
   that passed evaluation in the same run. To roll back, set it to an earlier version (or revert in Git and merge).
   Hosted agents: the agent endpoint's version selector in Foundry serves it (set by the same step); roll back by
   reverting in Git and merging, so both move together.
-- **Stop an agent:** set its kill switch `ks-agent-<agent>` to `suspended` (APIM, Named values); callers get
-  `503 AI_ROUTE_SUSPENDED`. The pipeline creates it once and never resets it; the smoke test skips suspended agents.
+- **Stop an agent:** set its kill switch `ks-agent-<agent>` to `suspended` with the
+  [kill-switch workflow](#the-kill-switch-workflow); callers get `503 AI_ROUTE_SUSPENDED`. agent-deploy creates the
+  switch as `active`. A release re-enables only the agents it switches to a **new version** (evaluated and approved):
+  releasing a fixed version brings a suspended agent back. Every other agent keeps its state, so an unrelated change
+  to the project never re-enables a suspended agent; the smoke test skips suspended agents.
+- **Status in the Developer Portal:** each of the agent's pages starts with its status, **Active** or **Suspended**
+  (since when and why). The kill-switch workflow writes it on suspend and activate and republishes the portal; a
+  release keeps it, or writes "Active since … (version N released)" when the release re-enabled the agent.
   The model and global kill switches are the gateway repository's.
 
 ### The kill-switch workflow
@@ -1222,15 +1252,19 @@ Actions > **kill-switch** > Run workflow:
 | environment | dev, uat or prd (each has its own APIM) |
 | action | `status`: list every kill switch in that APIM and its state (read only) · `suspend`: at once · `activate`: after a reviewer approves |
 | name | the switch, typed by hand: `ks-agent-<agent>` or `ks-tool-<project>-<tool>` (run `status` to see them). The run fails if that APIM has no such switch |
-| reason | reason or incident number, required for `suspend` and `activate` |
+| reason | reason or incident number, required for `suspend` and `activate`; also shown on the agent's Developer Portal pages, so keep it to an incident number or a short public reason |
 
 | Action | What happens |
 |---|---|
-| `suspend` | runs at once (an emergency action): the named value becomes `suspended`, callers get `503 AI_ROUTE_SUSPENDED`; nothing else changes (versions, access, the agent itself) |
-| `activate` | waits for a reviewer in `agent-<env>-release` (the release approvers), then the named value becomes `active` |
+| `suspend` | runs at once (an emergency action): the named value becomes `suspended`, callers get `503 AI_ROUTE_SUSPENDED`; nothing else changes (versions, access, the agent itself). An agent's portal pages then show "Suspended since … (reason)" and the portal is republished |
+| `activate` | waits for a reviewer in `agent-<env>-release` (the release approvers), then the named value becomes `active`; an agent's portal pages show "Active since … (reason)" |
 | `status` | the table of every `ks-*` switch in that APIM: this repository's (`ks-agent-*`, `ks-tool-*`) and the gateway's (`ks-model-*`, `ks-gateway-all`, read only here) |
 
-Each change's summary records the switch, before → after, who ran it and the reason, then the full status table.
+Each change's summary records the switch, before → after, who ran it and the reason, the portal pages it updated,
+then the full status table. Running `suspend` or `activate` on a switch already in that state changes nothing but
+adds the status line to the pages if it is missing. Tool switches (`ks-tool-*`) change no portal page: tool pages
+are managed by tool-deploy's Terraform. A suspended agent is also re-enabled by agent-deploy when a new version of it
+is released (see [Version served and stopping an agent](#version-served-and-stopping-an-agent)).
 Only this repository's switches can be changed (`ks-agent-*`, `ks-tool-*`); model and gateway switches are refused
 (the ai-gateway repository changes them). In uat and prd, the job also waits for `agent-uat`/`agent-prd`'s own
 reviewers, so a suspend there is approved too. Local equivalent: `python scripts/kill_switch.py status | suspend
