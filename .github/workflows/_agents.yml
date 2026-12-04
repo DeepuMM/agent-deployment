@@ -140,16 +140,16 @@ jobs:
           environment: ${{ inputs.environment }}
       - name: Smoke test every agent through the gateway
         run: python scripts/agent_pipeline.py smoke ${{ inputs.project }}
-      # Agent registry POC (developer portal catalog): the project's registry file, as served now. Never fails a release.
-      - name: Agent registry file (developer portal POC)
+      # Agent registry (developer portal widget): the project's registry file, as served now. Never fails a release.
+      - name: Agent registry file (developer portal widget)
         id: registry
         continue-on-error: true
         run: python scripts/agent_registry.py build ${{ inputs.project }}
-      - name: Publish the registry file to the portal's registry container
+      - name: Publish the registry file to the agent registry container
         if: ${{ steps.registry.outcome == 'success' && vars.REGISTRY_STORAGE_ACCOUNT != '' }}
         continue-on-error: true
         env:
-          REGISTRY_STORAGE_ACCOUNT: ${{ vars.REGISTRY_STORAGE_ACCOUNT }}   # the portal's registry storage (portal/infra)
+          REGISTRY_STORAGE_ACCOUNT: ${{ vars.REGISTRY_STORAGE_ACCOUNT }}   # the agent registry storage (portal/infra)
         run: python scripts/agent_registry.py publish ${{ inputs.project }}
       - if: ${{ steps.registry.outcome == 'success' }}
         continue-on-error: true

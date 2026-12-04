@@ -1,10 +1,10 @@
-"""Agent registry file for the developer portal's Agent catalog and Agent page (POC; see the feasibility doc "Agent
-registry on the developer portal").
+"""Agent registry files for the developer portal's Agent registry widget (a custom widget of the managed portal,
+portal/managed-widget; it reads them through the gateway's agent-registry API).
 
   agent_registry.py build <project>       .pipeline/registry/projects/<project>.json and docs/<agent>.md
   agent_registry.py combine <folder>      <folder>/agents.json: every project file under <folder>/projects, one list
   agent_registry.py publish <project>     uploads the project's file and its agents' docs to the registry container
-                                          (REGISTRY_STORAGE_ACCOUNT); the registry API combines the projects on read
+                                          (REGISTRY_STORAGE_ACCOUNT); the widget combines the projects when it loads
 
 `build` runs in agent-deploy's release job after `register`, so it describes what the gateway serves at that moment.
 Per agent it gathers, from places that already exist (nothing is typed by hand):
@@ -15,11 +15,11 @@ Per agent it gathers, from places that already exist (nothing is typed by hand):
   report link) and of its live evaluation;
 - the run: commit, run link, time.
 docs/<agent>.md is the agent's docs.md (the page body). Nothing secret is written: the files are read by every
-signed-in user of the portal. `combine` builds the combined list locally (a preview: the registry API combines the
-projects' files on read, the same way).
-`publish` puts the files where the portal's registry API reads them (a private blob container; the pipeline identity
-needs Storage Blob Data Contributor on it). A release writes only its own project's file and its agents' docs: there
-is no shared file, so releases of different projects never overwrite each other (the API combines the projects).
+signed-in user of the portal. `combine` builds the combined list locally (a preview: the widget combines the
+projects' files the same way when it loads).
+`publish` puts the files where the gateway's agent-registry API reads them (a private blob container; the pipeline
+identity needs Storage Blob Data Contributor on it). A release writes only its own project's file and its agents'
+docs: there is no shared file, so releases of different projects never overwrite each other.
 Needs the release job's environment (APIM_*, FOUNDRY_ACCOUNT, AGENTS_APP_ID) and Azure sign-in."""
 import datetime
 import glob

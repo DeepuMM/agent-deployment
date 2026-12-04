@@ -1,4 +1,4 @@
-# Portal POC infrastructure: the self-hosted developer portal's site, its registry API and the registry storage.
+# Agent registry storage: the files agent-deploy publishes and the gateway's agent-registry API reads (managed portal widget).
 # Applied with Contributor on the resource group; the role assignments are portal/setup_access.sh (an owner). E.g.
 #   terraform -chdir=portal/infra init -backend-config=... && terraform -chdir=portal/infra apply -var-file=dev.tfvars
 terraform {

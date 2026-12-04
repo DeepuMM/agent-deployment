@@ -19,8 +19,6 @@ gateway/sandbox/terraform.tfstate*
 postman/local.postman_environment.json
 .venv-eval/
 
-# developer portal build (portal/build.sh)
-portal/.build/
 
 # managed-portal widget build
 portal/managed-widget/node_modules/
