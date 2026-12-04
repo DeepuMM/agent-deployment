@@ -18,7 +18,7 @@ import sys
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from agent_pipeline import (METHODS, arm, env, note_for, page_note, publish_portal, status_note, summary,  # noqa: E402
-                            utc_now, with_note)
+                            utc_now, wait_for, with_note)
 
 OWNED = ("ks-agent-", "ks-tool-")             # this repository's switches
 STATES = {"suspend": "suspended", "activate": "active"}
@@ -81,10 +81,11 @@ def change(action, name, reason):
     if before == want:
         summary(f"`{name}` in `{env('APIM_NAME')}` is already **{want}**; nothing changed. Reason given: {reason}")
     else:
+        # APIM applies a named value change asynchronously (202): wait until it reports the new value.
         arm("PATCH", f"namedValues/{name}", {"properties": {"value": want}})
-        after = arm("GET", f"namedValues/{name}").json()["properties"].get("value")
-        if after != want:
-            sys.exit(f"{name}: still {after} after the change")
+        after = wait_for(f"namedValues/{name}", lambda x: x["properties"].get("value") == want
+                         and x["properties"].get("provisioningState", "Succeeded") == "Succeeded",
+                         timeout=300)["properties"]["value"]
         who = os.environ.get("GITHUB_ACTOR", "local")
         summary(f"### Kill switch `{name}`: {before} → **{after}**\n\n| | |\n|---|---|\n| APIM | `{env('APIM_NAME')}` |\n"
                 f"| Environment | {os.environ.get('PLATFORM_ENVIRONMENT', '-')} |\n| By | {who} |\n| Reason | {reason} |\n\n"
