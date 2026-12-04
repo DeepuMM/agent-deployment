@@ -1148,6 +1148,75 @@ def put_named_value(name, value, only_if_missing=False):
 
 METHODS = ("GET", "POST", "DELETE")
 
+# The agent's status on its Developer Portal pages: the first paragraph of each of its operation pages, "Active" or
+# "Suspended" (the kill switch ks-agent-<agent>). Written by kill_switch.py (suspend, activate) and by register (a
+# release re-enables the agents it switches to a new version; the others keep their state and their status line).
+STATUS_NOTE = re.compile(r"\A> \*\*(Active|Suspended)\*\*[^\n]*\n\n")
+
+
+def status_note(state, since=None, why=None):
+    """The status line (one paragraph): `state` is the switch's value; when and why, if known."""
+    why = " ".join(str(why or "").split()).replace("<", "").replace(">", "")[:200]
+    when = (f" since {since} UTC" if since else "") + (f" ({why})" if why else "")
+    if state == "suspended":
+        return f"> **Suspended**{when}: calls return `503 AI_ROUTE_SUSPENDED` until the agent is reactivated.\n\n"
+    return f"> **Active**{when}.\n\n"
+
+
+def with_note(description, note):
+    """`description` without its status line, with `note` on top."""
+    return note + STATUS_NOTE.sub("", description or "", count=1)
+
+
+def page_note(api_id, op_id):
+    """The status line on an operation's page now, or ''."""
+    r = arm("GET", f"apis/{api_id}/operations/{op_id}", ok=(200, 404))
+    m = STATUS_NOTE.match((r.json().get("properties") or {}).get("description") or "") if r.status_code == 200 else None
+    return m.group(0) if m else ""
+
+
+def note_for(state, current):
+    """The status line to write: the current one if it already says `state`, else a new one without a date."""
+    word = "Suspended" if state == "suspended" else "Active"
+    return current if current.startswith(f"> **{word}**") else status_note(state)
+
+
+def switch_state(name):
+    """A kill switch's value (lower case), or None if it doesn't exist."""
+    r = arm("POST", f"namedValues/{name}/listValue", ok=(200, 404))
+    return r.json()["value"].strip().lower() if r.status_code == 200 else None
+
+
+def utc_now():
+    return datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%d %H:%M")
+
+
+def agent_registry_entry(p, a, version):
+    """The agent's registry entry on the gateway (named value agent-meta-<agent>, like tool-meta for tools): what it is,
+    where to call it and who may invoke it, per access mode (agent.yaml `access`). Rewritten on every release."""
+    project = p["folder"]
+    invoke = {}
+    if "gateway" in a["access"]:
+        app = env("AGENTS_APP_ID")
+        invoke["gateway"] = {"role": f"agent.{project}.{a['name']}", "any_of": [f"agent.{project}.{a['name']}",
+                             f"agent.{project}.all"], "app_id": app, "token_scope": f"{app}/.default",
+                             "granted_by": "an owner of the AI gateway's agent app (README: Grant access)"}
+    if "foundry" in a["access"]:
+        invoke["foundry"] = {"role": "Foundry Agent Consumer", "scope": f"Foundry project {foundry_project(p)}",
+                             "token_scope": "https://ai.azure.com/.default",
+                             "granted_by": "an owner of the Foundry project (Azure role assignment)"}
+    return {"project": project, "name": a["name"], "owner": a.get("owner", ""), "display_name": a["display_name"],
+            "description": " ".join(str(a.get("description") or "").split())[:300], "kind": a["kind"],
+            "version": str(version), "endpoint": f"https://{env('APIM_NAME')}.azure-api.net/{p['gateway']['path']}/{a['name']}",
+            "access": a["access_mode"], "invoke": invoke, "kill_switch": f"ks-agent-{a['name']}"}
+
+
+def put_agent_registry(p, a, version):
+    name = f"agent-meta-{a['name']}"
+    arm("PUT", f"namedValues/{name}", {"properties": {"displayName": name, "secret": False, "tags": ["agent-meta"],
+        "value": json.dumps(agent_registry_entry(p, a, version), separators=(",", ":"))}})
+    wait_for(f"namedValues/{name}", lambda b: b["properties"].get("provisioningState", "Succeeded") == "Succeeded")
+
 
 def agent_paths(a):
     """The Foundry-identical paths a caller uses after {gateway}/<project path>/<agent>/ (see fragment agent-route)."""
@@ -1376,6 +1445,7 @@ def register(name):
     require_fragments("project-policy.xml", "agent-operation-policy.xml")
     versions =load_state(name, "versions") or sys.exit("Run deploy first: no versions recorded for this run")
     evals = load_state(name, "evals") or {}
+    states, reenabled = {}, {}   # each agent's kill switch after this release; the agents this release re-enabled
     for a in p["agents"]:
         v = versions[a["name"]]
         if v["new"] and not (evals.get(a["name"]) or {}).get("passed"):
@@ -1384,7 +1454,23 @@ def register(name):
             pin_endpoint(p, a["name"], v["version"])
         put_named_value(f"agent-name-{a['name']}", a["name"])
         put_named_value(f"agent-version-{a['name']}", v["version"])                # the version the gateway serves
-        put_named_value(f"ks-agent-{a['name']}", "active", only_if_missing=True)   # never re-enable a suspended agent
+        ks = f"ks-agent-{a['name']}"
+        if v["new"]:   # a released version (evaluated and approved) re-enables its agent, even if it was suspended
+            if switch_state(ks) == "suspended":
+                reenabled[a["name"]] = v["version"]
+            put_named_value(ks, "active")
+        else:          # an agent without a new version keeps its state: a suspended agent stays suspended
+            put_named_value(ks, "active", only_if_missing=True)
+        states[a["name"]] = switch_state(ks)
+        put_agent_registry(p, a, v["version"])   # registry entry: who may invoke it, endpoint, version, owner
+    summary(f"**{name}**: registry entries " + ", ".join(f"`agent-meta-{a['name']}`" for a in p["agents"])
+            + " (who may invoke each agent: " + "; ".join(
+                f"{a['name']}: " + " or ".join(
+                    (f"gateway role `agent.{p['folder']}.{a['name']}`" if x == "gateway" else
+                     f"Foundry Agent Consumer on Foundry project `{foundry_project(p)}`") for x in a["access"])
+                for a in p["agents"]) + ")")
+    for agent, version in reenabled.items():
+        summary(f"**{agent}**: kill switch `ks-agent-{agent}` suspended → **active** (version {version} released)")
 
     arm("PUT", f"apis/{api_id}", {"properties": {
         "displayName": f"AI project - {p['display_name']}", "description": p["docs"], "path": g["path"],
@@ -1396,10 +1482,19 @@ def register(name):
         if op["name"] not in wanted:   # an operation of an agent removed from the project, or of another layout
             arm("DELETE", f"apis/{api_id}/operations/{op['name']}")
             print(f"  operation {op['name']}: removed")
+    # Each page starts with the agent's status (Active or Suspended): kept as written by the kill-switch workflow while
+    # the state is unchanged; dated when this release re-enabled the agent.
     for op_id, (a, m) in wanted.items():
+        if a["name"] in reenabled:
+            note = status_note("active", utc_now(), f"version {reenabled[a['name']]} released")
+        else:
+            note = note_for(states[a["name"]], page_note(api_id, op_id))
+        doc = with_note(agent_operation_doc(p, a), note)
         arm("PUT", f"apis/{api_id}/operations/{op_id}", {"properties": {
             "displayName": f"{a['display_name']} ({m})", "method": m, "urlTemplate": f"/{a['name']}/*",
-            "description": agent_operation_doc(p, a)}})
+            "description": doc}})
+    if reenabled:
+        print(f"  re-enabled by this release: {', '.join(reenabled)}")
     print(f"  API {api_id} at /{g['path']}: {len(wanted)} operation(s), {len(p['agents'])} agent(s)")
 
     arm("PUT", f"apis/{api_id}/policies/policy", {"properties": {"format": "rawxml", "value": template(

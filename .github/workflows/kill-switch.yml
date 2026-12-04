@@ -6,6 +6,8 @@
 #   status    lists every kill switch in that environment's APIM (read only)
 #   suspend   runs at once (an emergency action): callers get 503 AI_ROUTE_SUSPENDED
 #   activate  waits for a reviewer (GitHub environment agent-<env>-release), then lets callers back in
+# An agent's Developer Portal pages show its status (Suspended or Active, since when and why); the portal is
+# republished. agent-deploy also re-enables an agent when it releases a new version of it.
 #
 # The switch name is typed by hand (e.g. ks-agent-expense-claim-agent); the run fails if that APIM has no such switch.
 name: kill-switch
@@ -28,7 +30,7 @@ on:
         type: string
         default: ""
       reason:
-        description: "Reason or incident number (required for suspend and activate; recorded in the summary)"
+        description: "Reason or incident number (required for suspend and activate; recorded in the summary and shown on the agent's portal pages)"
         type: string
         default: ""
 
