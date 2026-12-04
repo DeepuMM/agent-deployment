@@ -214,28 +214,58 @@ Derived, not set: the gateway URL `https://<APIM_NAME>.azure-api.net`, a Foundry
 
 ### Permissions
 
-The pipeline identity (one per environment) needs:
+Every pipeline signs in to Azure as the **environment's pipeline identity** (one per environment; dev:
+`id-promptops-pipeline`, a user-assigned managed identity) with **GitHub OIDC**: a federated credential per GitHub
+environment, no secrets. The pipelines have **no Entra (directory) rights and make no role assignments**: those are
+done once by an owner or admin with the commands listed below, and a pipeline that finds one missing stops with the
+command to run.
 
-| Role | Scope | For |
-|---|---|---|
-| **Foundry Project Manager** (or Contributor) | the agent Foundry account | create the Foundry project and its connections (onboarding; temporary connection in tool tests) |
-| **Foundry User** | the agent Foundry account | agent versions, evaluation runs, the smoke-test agent (onboarding, tool tests, agents); skill and toolbox versions, their defaults, the toolbox MCP endpoints (skills-release) |
-| **API Management Service Contributor** | the APIM instance | model, tool and agent APIs, named values, products, portal (also the agent registry widget, its page and menu item) |
-| Role **`agents.all`** | the gateway's agent app (Entra) | smoke tests call every agent. Assigned once per environment by ai-gateway `scripts/setup_agents_app.py`. The pipeline has **no Entra rights**: agent roles are created by an owner of the agent app (`roles`, below) |
-| **Storage Blob Data Contributor** | the Terraform state container | onboarding, tool and agent registry state |
-| **Contributor** | the gateway's resource group | the agent registry storage account (agent-registry pipeline, `portal/infra`) |
-| **Storage Blob Data Contributor** | the agent registry container (`<REGISTRY_STORAGE_ACCOUNT>/registry`) | agent-deploy, agent-eval and kill-switch write the registry files. Granted once by an owner: `portal/setup_access.sh` |
-| Federated credential | the identity, trusting `repo:<owner>@<id>/agent-deployment@<id>:environment:<env>` | GitHub OIDC sign-in |
+**Roles of the pipeline identity**
 
-APIM's managed identity also needs **Storage Blob Data Reader** on the agent registry container (the gateway's
-`agent-registry` API reads the files for the developer portal's widget); `portal/setup_access.sh` grants both registry
-roles, and the agent-registry pipeline stops with that command when one is missing.
+| Role | Scope | Pipelines | Why |
+|---|---|---|---|
+| Federated credential | the identity, trusting `repo:<owner>@<id>/agent-deployment@<id>:environment:<env>` for `model-<env>` and `agent-<env>` | all that touch Azure | GitHub OIDC sign-in, one credential per GitHub environment (the `agent-<env>-release` environments run no Azure steps and need none) |
+| **API Management Service Contributor** | the APIM instance | use-case-onboarding, tool-deploy, agent-deploy, agent-eval, kill-switch, agent-registry | write the model, tool and agent APIs and their policies, products, named values (served version `agent-version-*`, kill switches `ks-*`, registry entries `agent-meta-*`/`tool-meta-*`), the Developer Portal's content and publishing. agent-eval and the registry refresh read the served version and the switch states; kill-switch changes a switch and the agent's portal pages; agent-registry writes its gateway API, uploads the widget to the portal's storage, adds the page and menu item and publishes |
+| **Foundry User** | the agent Foundry account | use-case-onboarding, tool-deploy, agent-deploy, skills-release, agent-eval, kill-switch | agent versions, evaluation runs, live evaluation rules and the evaluator catalog (agent-deploy, agent-eval); the temporary agents of the smoke tests (onboarding, tool tests); skill and toolbox versions, their defaults and MCP endpoints (skills-release); the latest evaluation runs read into the agent registry (agent-deploy, agent-eval, kill-switch) |
+| **Foundry Project Manager** (or Contributor) | the agent Foundry account | use-case-onboarding, tool-deploy | create each Foundry project and its connections (onboarding); the temporary connection of the tool tests |
+| **Contributor** | the container registry (`ACR_NAME`) | agent-deploy | hosted agents: check whether the image tag exists, build and push it with ACR's cloud build (`az acr build`) |
+| **Log Analytics Reader** | App Insights' Log Analytics workspace (`TELEMETRY_WORKSPACE_ID`) | agent-deploy, agent-eval | the custom evaluators read each call's telemetry (gateway path with Content Safety, token and latency budgets) |
+| **Storage Blob Data Contributor** | the Terraform state container | use-case-onboarding, tool-deploy, agent-registry | read and write each unit's state (`ai-gateway-model-access-<project>-<env>`, `tool-<project>-<tool>-<env>`, `agent-registry-<env>`) |
+| **Contributor** | the gateway's resource group | agent-registry | create the agent registry storage account (Terraform, `portal/infra`) |
+| **Storage Blob Data Contributor** | the agent registry container (`<REGISTRY_STORAGE_ACCOUNT>/registry`) | agent-deploy, agent-eval, kill-switch | write each project's registry file and its agents' docs (the developer portal's Agent registry). agent-registry checks the grant |
+| App role **`agents.all`** | the gateway's agent app (Entra) | agent-deploy | the smoke tests call every agent through the gateway |
 
-Set up by the gateway repository, not here: APIM's managed identity (system-assigned, or the user-assigned one in the gateway's `APIM_IDENTITY_CLIENT_ID`) has **Foundry User** on the agent account (so the
-gateway can call the agents) and the custom role **Foundry Agent User Identity Impersonation** there (so it can pass
-the caller's identity to hosted agents); the Foundry projects' own identities need no role (they only call the
-gateway). In test, `id-promptops-pipeline` has Contributor on the resource group, which covers the Contributor-level
-rows (see the gateway repository's `gateway/test-setup/`).
+agent-deploy also reads role assignments (Reader-level, included above) to check that a toolbox agent's identity can
+read its toolbox, and agent-registry to check the two registry grants. In test, `id-promptops-pipeline` has
+Contributor on the resource group, which also covers the Contributor-level rows (see the gateway repository's
+`gateway/test-setup/`). The ai-gateway repository's pipelines use the same identity for the platform (models, gateway);
+their roles are documented there.
+
+**Per pipeline**
+
+| Pipeline | Needs |
+|---|---|
+| use-case-onboarding | APIM Service Contributor, Foundry Project Manager, Foundry User, Terraform state |
+| tool-deploy | APIM Service Contributor, Foundry Project Manager, Foundry User, Terraform state |
+| agent-deploy | APIM Service Contributor, Foundry User, Contributor on the container registry, Log Analytics Reader, registry container, `agents.all` |
+| skills-release | Foundry User |
+| agent-eval | APIM Service Contributor (reads the served version), Foundry User, Log Analytics Reader, registry container |
+| kill-switch | APIM Service Contributor, Foundry User and registry container (the agent registry refresh) |
+| agent-registry | APIM Service Contributor, Contributor on the resource group, Terraform state; checks the registry container grants |
+| ci | none (no Azure) |
+
+**Granted once, outside the pipelines** (an owner, an Entra admin or the platform team)
+
+| Grant | To | Why | How |
+|---|---|---|---|
+| App role `agents.all` | the pipeline identity | smoke tests | ai-gateway `scripts/setup_agents_app.py` |
+| Agent roles `agent.<project>.<agent>` exist on the agent app | callers | who may call an agent through the gateway | an owner of the agent app: `python3 scripts/agent_pipeline.py roles <project>` ([Access to agents](#access-to-agents)) |
+| Storage Blob Data Contributor / Reader on the registry container | the pipeline identity / APIM's managed identity | publish / read the agent registry | an owner: `portal/setup_access.sh` |
+| **Foundry User** on the Foundry project | each toolbox agent's own identity | read its toolbox | the command agent-deploy prints when it's missing ([Agents on toolboxes](#agents-on-toolboxes)) |
+| **AcrPull** on the container registry | each Foundry project's managed identity that runs hosted agents | Foundry pulls the image as the project | the platform team, once per project |
+| **Foundry User** on the project, **Monitoring Reader** on its Application Insights | each Foundry project's managed identity | Foundry runs live evaluation as the project (scheduled evaluation of a hosted agent's traces) | the platform team, once per project |
+| **Foundry User** and **Foundry Agent User Identity Impersonation** on the agent account | APIM's managed identity | the gateway calls the agents and passes the caller's identity to hosted agents | the gateway repository |
+| Required reviewers | GitHub environments `agent-<env>-release` (and `agent-uat`, `agent-prd`) | approvals of agent releases, skill releases and kill-switch activations | `scripts/set_release_reviewers.sh` |
 
 ## Two repositories
 
