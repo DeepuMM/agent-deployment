@@ -36,5 +36,6 @@ npm ci --no-audit --no-fund
 export ARM_ACCESS_TOKEN="${ARM_ACCESS_TOKEN:-$(az account get-access-token --resource https://management.azure.com/ --query accessToken -o tsv)}"
 npx webpack --config webpack.publisher.js
 node dist/publisher/index.js
+python3 "$HERE/add_menu_link.py" dist/website
 sed "s/__TENANT_ID__/$AZURE_TENANT_ID/" "$HERE/site/staticwebapp.config.json" > dist/website/staticwebapp.config.json
 echo "built: $WORK/dist/website"
