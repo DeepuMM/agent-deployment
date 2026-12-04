@@ -66,10 +66,13 @@ kill-switch workflow (status), which today update the managed portal's pages but
    Storage Blob Data Owner on the registry storage, the pipeline Storage Blob Data Contributor on the `registry`
    container, and creates the site's sign-in app registration (single tenant) with its ID and secret in the site's
    settings. The secret lives only there; rotate it yearly by re-running the script.
-3. **GitHub variables** on `agent-dev`: `REGISTRY_STORAGE_ACCOUNT`, `PORTAL_REGISTRY_API`, `PORTAL_SITE_NAME`
+3. **Portal CORS** (APIM, once): add the site's address to APIM's portal CORS allowed origins (Azure portal: APIM >
+   Developer portal > Portal settings > CORS, or `portalconfigs/default` `cors.allowedOrigins`), so the API and
+   product pages can read APIM's portal backend from the site. Additive; revert by removing the entry.
+4. **GitHub variables** on `agent-dev`: `REGISTRY_STORAGE_ACCOUNT`, `PORTAL_REGISTRY_API`, `PORTAL_SITE_NAME`
    (the Terraform outputs).
-4. **Deploy:** run the portal workflow; run agent-deploy once (manual run) so every project publishes its file.
-5. **Pages** (once; the content lives in APIM and is shared with the managed portal):
+5. **Deploy:** run the portal workflow; run agent-deploy once (manual run) so every project publishes its file.
+6. **Pages** (once; the content lives in APIM and is shared with the managed portal):
    `python portal/pages.py backup <file>` then `python portal/pages.py create` adds `/agents` (Agent catalog) and
    `/agent` (Agent page), copying the layout of the portal's APIs page; then run the portal workflow. The managed
    portal skips pages whose widgets it doesn't know (404 there), so they appear only on the self-hosted site; publish
@@ -79,7 +82,7 @@ kill-switch workflow (status), which today update the managed portal's pages but
 ## Open items (POC)
 
 - Prove the build against a v2 gateway (the sandbox's Basic v2 instance) before uat and prd.
-- The API reference pages on the new site: add the site's domain to APIM's portal CORS and to the portal's own Entra
-  app registration (sign-in for try-it).
+- Sign-in to APIM on the new site (try-it, subscriptions): add the site's address to the portal's own Entra app
+  registration (the CORS part is step 3).
 - Refresh the registry from agent-eval (nightly) and the kill-switch workflow.
 - Upstream upgrades: bump `upstream.json`; `apply_overlay.py` fails if the anchors moved.
