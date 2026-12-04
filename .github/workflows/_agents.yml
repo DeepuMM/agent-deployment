@@ -145,6 +145,12 @@ jobs:
         id: registry
         continue-on-error: true
         run: python scripts/agent_registry.py build ${{ inputs.project }}
+      - name: Publish the registry file to the portal's registry container
+        if: ${{ steps.registry.outcome == 'success' && vars.REGISTRY_STORAGE_ACCOUNT != '' }}
+        continue-on-error: true
+        env:
+          REGISTRY_STORAGE_ACCOUNT: ${{ vars.REGISTRY_STORAGE_ACCOUNT }}   # the portal's registry storage (portal/infra)
+        run: python scripts/agent_registry.py publish ${{ inputs.project }}
       - if: ${{ steps.registry.outcome == 'success' }}
         continue-on-error: true
         uses: actions/upload-artifact@v4

@@ -1,0 +1,4 @@
+subscription_id       = "<subscription>"
+resource_group_name   = "az-rg-tst-model-npr-01"
+location              = "eastus2"
+suffix                = "3471ad"

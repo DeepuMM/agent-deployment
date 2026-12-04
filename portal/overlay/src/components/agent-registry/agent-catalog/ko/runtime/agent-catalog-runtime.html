@@ -1,0 +1,45 @@
+<div class="agent-registry agent-catalog">
+    <!-- ko if: working -->
+    <spinner class="block" role="presentation"></spinner>
+    <!-- /ko -->
+    <!-- ko if: error -->
+    <p class="text-danger" role="alert" data-bind="text: error"></p>
+    <!-- /ko -->
+    <!-- ko ifnot: working() || error() -->
+    <div class="form-inline agent-catalog-filters">
+        <input type="search" class="form-control form-control-sm" placeholder="Search agents" aria-label="Search agents"
+            data-bind="textInput: search" />
+        <select class="form-control form-control-sm" aria-label="Project"
+            data-bind="options: projects, optionsCaption: 'All projects', value: project"></select>
+        <select class="form-control form-control-sm" aria-label="Owner"
+            data-bind="options: owners, optionsCaption: 'All owners', value: owner"></select>
+        <select class="form-control form-control-sm" aria-label="Model"
+            data-bind="options: models, optionsCaption: 'All models', value: model"></select>
+        <select class="form-control form-control-sm" aria-label="Status"
+            data-bind="options: statuses, optionsCaption: 'Any status', value: status"></select>
+    </div>
+    <p class="text-muted agent-catalog-count">
+        <span data-bind="text: shown().length"></span> of <span data-bind="text: agents().length"></span> agents ·
+        <span data-bind="text: environment"></span> · updated <span data-bind="text: generated"></span>
+    </p>
+    <div class="agent-catalog-cards" data-bind="foreach: shown">
+        <a class="agent-card" data-bind="attr: { href: $parent.pageUrl($data) }">
+            <div class="agent-card-head">
+                <strong data-bind="text: display_name"></strong>
+                <span class="badge" data-bind="text: status, css: { 'badge-suspended': status === 'suspended' }"></span>
+            </div>
+            <p class="agent-card-description" data-bind="text: description"></p>
+            <div class="agent-card-badges">
+                <span class="badge" data-bind="text: project.display_name"></span>
+                <span class="badge" data-bind="text: kind"></span>
+                <!-- ko if: model --><span class="badge" data-bind="text: model"></span><!-- /ko -->
+                <!-- ko if: version --><span class="badge" data-bind="text: 'v' + version"></span><!-- /ko -->
+            </div>
+            <p class="text-muted agent-card-owner">Owner: <span data-bind="text: owner"></span></p>
+        </a>
+    </div>
+    <!-- ko if: shown().length === 0 -->
+    <p>No agent matches the filters.</p>
+    <!-- /ko -->
+    <!-- /ko -->
+</div>

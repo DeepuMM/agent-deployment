@@ -1,0 +1,79 @@
+<div class="agent-registry agent-page">
+    <p><a data-bind="attr: { href: catalogUrl }">&larr; All agents</a></p>
+    <!-- ko if: working -->
+    <spinner class="block" role="presentation"></spinner>
+    <!-- /ko -->
+    <!-- ko if: error -->
+    <p class="text-danger" role="alert" data-bind="text: error"></p>
+    <!-- /ko -->
+    <!-- ko with: agent -->
+    <h1 data-bind="text: display_name"></h1>
+    <div class="agent-card-badges">
+        <span class="badge" data-bind="text: status, css: { 'badge-suspended': status === 'suspended' }"></span>
+        <span class="badge" data-bind="text: project.display_name"></span>
+        <span class="badge" data-bind="text: kind"></span>
+        <!-- ko if: model --><span class="badge" data-bind="text: model"></span><!-- /ko -->
+        <!-- ko if: version --><span class="badge" data-bind="text: 'version ' + version"></span><!-- /ko -->
+    </div>
+    <p data-bind="text: description"></p>
+    <p class="text-muted">Owner: <span data-bind="text: owner"></span> · project owner: <span data-bind="text: project.owner"></span></p>
+    <!-- ko if: status === 'suspended' -->
+    <p class="text-danger" role="status">Suspended: calls return <code>503 AI_ROUTE_SUSPENDED</code> until the agent is reactivated.</p>
+    <!-- /ko -->
+
+    <h2>How to call it</h2>
+    <p>Base URL (in place of the agent's Foundry address):</p>
+    <pre><code data-bind="text: endpoint"></code></pre>
+    <p>Accepted tokens: <strong data-bind="text: access"></strong>.
+        <a data-bind="attr: { href: api_reference }">API reference and try-it</a></p>
+
+    <h2>Get access</h2>
+    <!-- ko with: invoke.gateway -->
+    <p><strong>Gateway token</strong> (scope <code data-bind="text: token_scope"></code>): your identity needs the app role
+        <code data-bind="text: role"></code> (or <code data-bind="text: any_of[1]"></code>) on the AI gateway's agent app.
+        Granted by <span data-bind="text: granted_by"></span>.</p>
+    <!-- /ko -->
+    <!-- ko with: invoke.foundry -->
+    <p><strong>Foundry token</strong> (scope <code data-bind="text: token_scope"></code>): your identity needs
+        <code data-bind="text: role"></code> on <span data-bind="text: scope"></span>.
+        Granted by <span data-bind="text: granted_by"></span>.</p>
+    <!-- /ko -->
+
+    <!-- ko if: tools.length || toolboxes.length -->
+    <h2>Tools</h2>
+    <ul>
+        <!-- ko foreach: tools -->
+        <li><code data-bind="text: tool"></code><!-- ko if: allowed_tools.length -->: <span data-bind="text: allowed_tools.join(', ')"></span><!-- /ko --></li>
+        <!-- /ko -->
+        <!-- ko foreach: toolboxes -->
+        <li>toolbox <code data-bind="text: $data"></code></li>
+        <!-- /ko -->
+    </ul>
+    <!-- /ko -->
+
+    <h2>Limits per caller</h2>
+    <p><span data-bind="text: limits.rate_limit_per_minute"></span> calls a minute,
+        <span data-bind="text: limits.quota_per_day"></span> a day.</p>
+
+    <h2>Evaluation</h2>
+    <!-- ko foreach: $parent.evaluations -->
+    <h3 data-bind="text: title"></h3>
+    <p class="text-muted"><span data-bind="text: run.date"></span>
+        <!-- ko if: run.agent_version --> · version <span data-bind="text: run.agent_version"></span><!-- /ko -->
+        <!-- ko if: run.items --> · <span data-bind="text: run.items"></span> items<!-- /ko -->
+        <!-- ko if: run.report --> · <a data-bind="attr: { href: run.report }" target="_blank" rel="noopener">report in Foundry</a><!-- /ko --></p>
+    <table class="table">
+        <thead><tr><th>Evaluator</th><th>Pass rate</th></tr></thead>
+        <tbody data-bind="foreach: rows"><tr><td data-bind="text: name"></td><td data-bind="text: rate"></td></tr></tbody>
+    </table>
+    <!-- /ko -->
+    <!-- ko if: $parent.evaluations().length === 0 --><p>No evaluation run yet.</p><!-- /ko -->
+
+    <h2>Documentation</h2>
+    <div data-bind="markdown: $parent.docs"></div>
+
+    <p class="text-muted">Deployed <span data-bind="text: deployed.time"></span> from commit
+        <code data-bind="text: deployed.commit.substring(0, 7)"></code>
+        <!-- ko if: deployed.run --> · <a data-bind="attr: { href: deployed.run }" target="_blank" rel="noopener">pipeline run</a><!-- /ko --></p>
+    <!-- /ko -->
+</div>
