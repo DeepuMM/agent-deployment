@@ -12,6 +12,19 @@ gateway:                                 # per-agent limits, on top of the proje
   rate_limit_per_minute: 30              # per subscription, for this agent
   quota_per_day: 2000
 
+# PII check at the gateway (README "PII check per agent"): example of BLOCK with both detectors. Leave questions never
+# need an ID card, phone, email or card number, so a message containing one is refused (400 pii_detected) and never
+# reaches the agent. Names and places (Person, Address) are not listed: "my manager Somchai" or "a trip to Chiang Mai"
+# are ordinary leave questions and must not be refused.
+pii:
+  mode: block
+  on_unavailable: block         # default; shown for clarity
+  language_service:
+    language: en
+    categories: [Email, PhoneNumber, THPopulationIdentificationCode, CreditCardNumber]   # min_confidence: default 0.8
+  regex:
+    patterns: [THMobile]        # Thai mobile numbers in any format, also when Language misses them
+
 docs_file: docs.md                       # operation documentation in the APIM Developer Portal
 tests_file: tests.yaml                   # smoke tests run through the gateway after deployment
 evals_file: evals.yaml                   # Foundry evaluation gate before the gateway switches version
