@@ -11,6 +11,12 @@ gateway:
   rate_limit_per_minute: 30
   quota_per_day: 2000
 
+# PII check at the gateway (README "PII check per agent"): example of SKIPPING it. This agent answers general policy
+# questions and stores nothing, so it opts out: no check, no Language call, no cost. Leaving pii out entirely does the
+# same (every agent without pii is off); writing mode: off makes the choice visible in review.
+pii:
+  mode: off
+
 docs_file: docs.md
 tests_file: tests.yaml
 evals_file: evals.yaml

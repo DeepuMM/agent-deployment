@@ -28,6 +28,24 @@ gateway:
   rate_limit_per_minute: 30
   quota_per_day: 1000
 
+# PII check at the gateway (README "PII check per agent"): example of REDACT with both detectors. Employees may paste
+# their ID card number, phone or bank account into a claim; the agent doesn't need them, so the gateway replaces them
+# with tags ([Person], [THBankAccount], ...) before the agent, and Foundry, ever see them.
+pii:
+  mode: redact                  # the agent still answers, without the personal data
+  on_unavailable: block         # if the Language service is down: 503, rather than pass the data on
+  language_service:             # Azure AI Language (Southeast Asia)
+    language: th                # employees write in Thai or English
+    min_confidence: 0.8
+    categories: [Person, Email, PhoneNumber, THPopulationIdentificationCode, CreditCardNumber, InternationalBankingAccountNumber]
+  regex:                        # what Language doesn't detect
+    patterns: [THBankAccount, THBankAccountKeyword, THMobile]   # shared: templates/pii-patterns.yaml
+    custom:                     # this agent only (example format: replace with the real employee ID format)
+      EmployeeId:
+        regex: '\bEMP-?\d{6}\b'
+        must_match: ["claim for employee EMP-123456", "EMP123456"]
+        must_not_match: ["EMP-12345", "TEMP-1234567"]
+
 docs_file: docs.md
 tests_file: tests.yaml
 evals_file: evals.yaml
