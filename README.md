@@ -257,6 +257,7 @@ gateway repository's files, and stops with a clear message if the gateway isn't 
 | `projects/<project>/skills/<skill>/` | a skill: `SKILL.md`, `references/`, `scripts/`, `assets/`, and its release tests `tests.yaml`; see [Skills (PromptOps)](#skills-promptops) |
 | `projects/<project>/toolboxes/<toolbox>.yaml` | a toolbox: the project skills it serves to agents |
 | `onboarding/terraform` | use-case onboarding stack (state `ai-gateway-model-access-<project>-<env>.tfstate`) |
+| `docs/prompt-agents-skills.md` | prompt agents and skills: what works with native and connected models (tests of 2026-12-09) |
 | `templates/pii-patterns.yaml` | shared regex patterns for the agents' PII check (platform team), each with examples that `ci` runs; see [PII check per agent](#pii-check-per-agent) |
 | `templates/` | the agent operation and project API policies: each agent's and project's own values, plus the shared fragments by name ([APIM policies](#apim-policies-base-first)) |
 | `scripts/check_apim_policies.py` | `ci`: every APIM policy template starts each section with `<base />` |
@@ -1013,6 +1014,12 @@ harness agents ("not enabled for this subscription"), so `validate` asks for `ha
 and deploy then fails with Foundry's message until the harness is enabled. agent-deploy's triggers leave out `skills/`
 and `toolboxes/`: a prompt agent on a toolbox gets a new skill version at its next agent-deploy run (a manual run or
 any change to the project's agents).
+
+> **Prompt agents can't use toolbox skills here, with any model, even a skill that is only a `SKILL.md`; with an
+> admin connected model Foundry refuses the toolbox outright** ("not supported with BYO model: toolbox"). Use a hosted
+> agent for skills, or put the skill's text in the prompt agent's instructions. Tests, Foundry's messages, why the
+> toolbox's MCP endpoint offers a prompt agent nothing (skills are MCP resources, not tools) and how to reproduce:
+> [docs/prompt-agents-skills.md](docs/prompt-agents-skills.md).
 
 **The agent's identity needs Foundry User on the Foundry project** to read its toolboxes (each agent has its own Entra
 agent identity, `instance_identity` in Foundry). deploy checks it for every agent with `toolboxes` and, when it is
