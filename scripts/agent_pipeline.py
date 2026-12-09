@@ -170,7 +170,6 @@ PLATFORM_ENV = {
     "TOOLBOX_ENDPOINT": "with exactly one toolbox: its MCP endpoint, <project endpoint>/toolboxes/<t>/mcp?api-version=v1 "
                         "(the toolbox's default version, so each skill's default version)",
 }
-HARNESS = "microsoft_copilot_preview"     # prompt agents use skills only through the Copilot harness (preview)
 RESERVED_ENV = set(PLATFORM_ENV) | {"FOUNDRY_PROJECT_ENDPOINT"}
 ENV_LINE = re.compile(r"^\s*(?:export\s+)?([A-Za-z_][A-Za-z0-9_]*)\s*=\s*(.*?)\s*$")
 
@@ -278,8 +277,8 @@ def load_agent(folder, p=None):
         identity = {"model": a.get("model"), "instructions": a["instructions"], "description": a.get("description")}
         if a.get("tools"):   # only when set, so agents without tools keep their existing definition hash
             identity["tools"] = a["tools"]
-        if a["toolboxes"]:   # likewise; deploy adds the skill versions they resolve to (fixed per agent version)
-            identity.update(toolboxes=a["toolboxes"], harness=a.get("harness"))
+        if a["toolboxes"]:   # likewise: one MCP tool per toolbox (toolbox_tools)
+            identity["toolboxes"] = a["toolboxes"]
     a["definition_sha256"] = hashlib.sha256(json.dumps(identity, sort_keys=True).encode()).hexdigest()
     return a
 
@@ -1001,43 +1000,48 @@ def pii_doc(a):
 
 
 def validate_toolboxes(scope, project, a):
-    """agent.yaml toolboxes: toolboxes of the agent's project (projects/<p>/toolboxes/<t>.yaml). A hosted agent reads them
-    at run time (TOOLBOX_ENDPOINT); a prompt agent uses their skills only through the Copilot harness (harness:
-    microsoft_copilot_preview, chosen when the agent is created), with the skill versions fixed per agent version."""
+    """agent.yaml toolboxes: toolboxes of the agent's project (projects/<p>/toolboxes/<t>.yaml, released by
+    skills-release). A hosted agent reads them at run time (TOOLBOX_ENDPOINT); a prompt agent gets one MCP tool per
+    toolbox (toolbox_tools) and uses the skills through the toolbox's skills shell tool. No harness."""
     errors, boxes = [], project_toolboxes(project)
     if not isinstance(a["toolboxes"], list) or any(not isinstance(t, str) for t in a["toolboxes"]):
         return [f"{scope}: toolboxes must be a list of toolbox names"]
     for t in a["toolboxes"]:
         if t not in boxes:
             errors.append(f"{scope}: toolbox {t} is not in projects/{project}/toolboxes/ (released by skills-release)")
-    if a.get("harness") not in (None, HARNESS):
-        errors.append(f"{scope}: harness must be {HARNESS} (or left out)")
-    if a.get("harness") and a["kind"] != "prompt":
-        errors.append(f"{scope}: harness is for prompt agents (a hosted agent runs its own code)")
-    if a["toolboxes"] and a["kind"] == "prompt" and a.get("harness") != HARNESS:
-        errors.append(f"{scope}: a prompt agent uses toolbox skills only through the Copilot harness: set harness: "
-                      f"{HARNESS} (preview; Foundry must have it enabled for the subscription, and it can be chosen "
-                      "only when the agent is created)")
+        elif a["kind"] == "prompt" and boxes[t].get("shell") is not True:
+            errors.append(f"{scope}: toolbox {t} has no skills shell tool, which a prompt agent needs to use its skills: "
+                          f"set shell: true in projects/{project}/toolboxes/{t}.yaml (README: A toolbox)")
+    if "harness" in a:
+        errors.append(f"{scope}: harness is no longer used: a prompt agent uses toolbox skills through the toolbox's "
+                      "MCP endpoint (docs/prompt-agents-skills.md); remove it")
     return errors
 
 
-def prompt_skills(p, project, a):
-    """A prompt agent's skills: every skill its toolboxes list (Git), at the skill's current default version in Foundry.
-    Fixed in the agent version (Foundry stores the resolved version), so a new default reaches the agent through a new
-    agent version: evaluated, approved, then served."""
-    import requests as rq
-    boxes, out = project_toolboxes(p["folder"]), []
+def toolbox_shell_released(p, a):
+    """A prompt agent's toolboxes must serve the skills shell tool in Foundry (the toolbox's default version), which
+    skills-release adds after shell: true is merged and approved. Otherwise the agent would fail on every request."""
     token = cred.get_token("https://ai.azure.com/.default").token
     for t in a["toolboxes"]:
-        for s in boxes[t].get("skills") or []:
-            r = rq.get(f"{p['foundry_project_endpoint']}/skills/{s}", params={"api-version": "v1"}, timeout=60,
-                       headers={"Authorization": f"Bearer {token}", "Foundry-Features": "Skills=V1Preview"})
-            if r.status_code != 200:
-                sys.exit(f"{a['name']}: skill {s} (toolbox {t}) is not in Foundry yet: run skills-release first "
-                         f"({r.status_code})")
-            if s not in [x["name"] for x in out]:
-                out.append({"name": s, "version": str(r.json()["default_version"])})
-    return out
+        r = requests.get(f"{p['foundry_project_endpoint']}/toolboxes/{t}", params={"api-version": "v1"}, timeout=60,
+                         headers={"Authorization": f"Bearer {token}", "Foundry-Features": "Toolboxes=V1Preview"})
+        box = r.json() if r.ok else {}
+        default = box.get("default_version")
+        v = requests.get(f"{p['foundry_project_endpoint']}/toolboxes/{t}/versions/{default}", params={"api-version": "v1"},
+                         timeout=60, headers={"Authorization": f"Bearer {token}",
+                                              "Foundry-Features": "Toolboxes=V1Preview"}).json() if default else {}
+        if not any(x.get("type") == "shell" for x in v.get("tools") or []):
+            sys.exit(f"{a['name']}: toolbox {t} in Foundry (default version {default or 'none'}) has no skills shell tool "
+                     "yet: approve skills-release for shell: true first, then re-run agent-deploy")
+
+
+def toolbox_tools(p, a):
+    """A prompt agent's toolboxes as MCP tools: the toolbox's consumer endpoint (its default version, whose skills
+    follow each skill's default version), so a skills release or rollback reaches the agent on its next call, without
+    a new agent version. Foundry calls it without a connection; the agent needs no role (checked in dev). The model
+    loads a skill through the toolbox's skills shell tool (skills_pipeline.py)."""
+    return [{"type": "mcp", "server_label": re.sub(r"[^A-Za-z0-9_]", "_", f"toolbox_{t}"),
+             "server_url": toolbox_endpoint(p, t), "require_approval": "never"} for t in a["toolboxes"]]
 
 
 # ----------------------------------------------------------------------------- Foundry
@@ -1051,9 +1055,8 @@ def deploy(name):
     registry = {k: tool_registry(k) for k in sorted(used)}
     state = {}
     for a in p["agents"]:
-        if a["kind"] == "prompt" and a["toolboxes"]:   # the skill versions are part of what is evaluated and approved
-            a["skills"] = prompt_skills(p, name, a)
-            a["definition_sha256"] = hashlib.sha256((a["definition_sha256"] + json.dumps(a["skills"])).encode()).hexdigest()
+        if a["kind"] == "prompt" and a["toolboxes"]:
+            toolbox_shell_released(p, a)
         served = served_version(a["name"])
         try:
             versions = list(project.agents.list_versions(a["name"]))
@@ -1074,11 +1077,8 @@ def deploy(name):
             v = project.agents.create_version(
                 agent_name=a["name"], description=a["description"],
                 definition=PromptAgentDefinition(model=a["model"], instructions=a["instructions"],
-                                                 tools=mcp_tools(p, a, registry) or None) if not a["toolboxes"] else
-                # toolbox skills: the Copilot harness and the resolved skill versions (raw mapping: preview fields)
-                PromptAgentDefinition({"kind": "prompt", "model": a["model"], "instructions": a["instructions"],
-                                       "tools": mcp_tools(p, a, registry) or [], "harness": {"type": a["harness"]},
-                                       "skills": a["skills"]}), metadata=metadata)
+                                                 tools=(mcp_tools(p, a, registry) + toolbox_tools(p, a)) or None),
+                metadata=metadata)
         summary(f"**{a['name']}**: deployed Foundry agent version {v.version} (not live until it passes evaluation)")
         state[a["name"]] = {"version": str(v.version), "new": True}
     save_state(name, "versions", state)
@@ -1089,12 +1089,13 @@ FOUNDRY_USER = "53ca6127-db72-4b80-b1b0-d745d6d5456d"   # built-in role Foundry 
 
 
 def toolbox_access(p, project):
-    """An agent that uses toolboxes calls the toolbox endpoint with its own Entra agent identity, which needs Foundry
-    User on the Foundry project. Role assignments are made by an owner, not the pipeline: stop here with the command."""
+    """A hosted agent that uses toolboxes calls the toolbox endpoint with its own Entra agent identity, which needs
+    Foundry User on the Foundry project. Role assignments are made by an owner, not the pipeline: stop here with the
+    command. (A prompt agent's toolbox MCP tool is called by Foundry and needs no role.)"""
     scope = (f"/subscriptions/{env('FOUNDRY_SUBSCRIPTION_ID')}/resourceGroups/{env('FOUNDRY_RESOURCE_GROUP')}/providers/"
              f"Microsoft.CognitiveServices/accounts/{env('FOUNDRY_ACCOUNT')}/projects/{foundry_project(p)}")
     missing = []
-    for a in [x for x in p["agents"] if x["toolboxes"]]:
+    for a in [x for x in p["agents"] if x["toolboxes"] and x["kind"] == "hosted"]:
         principal = ((project.agents.get(agent_name=a["name"]).as_dict().get("instance_identity") or {})
                      .get("principal_id"))
         if not principal:

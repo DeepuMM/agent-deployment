@@ -6,6 +6,11 @@ description: Answers employee questions about travel and expense claims.
 owner: finance-platform-team
 model: proj-default-models/gpt-5.4-mini
 instructions_file: instructions.md
+# Skills from the project's toolbox (projects/proj-default/toolboxes/expense-policy.yaml: expense-claim-check),
+# released by skills-release. A prompt agent: the pipeline adds the toolbox as an MCP tool (no harness); the model loads
+# the skill through the toolbox's skills shell tool and gets each new skill version on its next call, without a new
+# agent version (README: Agents on toolboxes).
+toolboxes: [expense-policy]
 
 gateway:
   rate_limit_per_minute: 30

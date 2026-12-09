@@ -2,3 +2,5 @@
   must_contain_any: ["30"]
 - input: What is the hotel limit for domestic travel?
   must_contain_any: ["2,500", "2500"]
+- input: I stayed 3 nights in a hotel in Chiang Mai at 3,000 THB per night. Is that within policy, and by how much am I over in total?
+  must_contain_any: ["1,500", "1500"]                # the expense-claim-check skill: 500 THB over per night, 3 nights

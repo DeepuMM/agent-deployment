@@ -257,6 +257,7 @@ gateway repository's files, and stops with a clear message if the gateway isn't 
 | `projects/<project>/skills/<skill>/` | a skill: `SKILL.md`, `references/`, `scripts/`, `assets/`, and its release tests `tests.yaml`; see [Skills (PromptOps)](#skills-promptops) |
 | `projects/<project>/toolboxes/<toolbox>.yaml` | a toolbox: the project skills it serves to agents |
 | `onboarding/terraform` | use-case onboarding stack (state `ai-gateway-model-access-<project>-<env>.tfstate`) |
+| `docs/prompt-agents-skills.md` | prompt agents on toolboxes: the skills shell tool, skill updates, tests of 2026-12-09 |
 | `templates/pii-patterns.yaml` | shared regex patterns for the agents' PII check (platform team), each with examples that `ci` runs; see [PII check per agent](#pii-check-per-agent) |
 | `templates/` | the agent operation and project API policies: each agent's and project's own values, plus the shared fragments by name ([APIM policies](#apim-policies-base-first)) |
 | `scripts/check_apim_policies.py` | `ci`: every APIM policy template starts each section with `<base />` |
@@ -887,13 +888,31 @@ name: expense-policy                 # = the file name
 description: Expense policy skills for employee assistants.
 skills:                              # skills of this project; each is served at its default version
   - expense-claim-check
+shell: true                          # optional, default false: also serve the skills to prompt agents (below)
 ```
+
+| | `shell: false` (default) | `shell: true` |
+|---|---|---|
+| What the toolbox holds | the skills | the skills and a shell tool named `skills` that serves them |
+| Hosted agents (option 1, option 2) | ✅ | ✅ unchanged (they read the skills, not the tool) |
+| Prompt agents | ❌ (`validate` refuses a prompt agent on it) | ✅ any model, the skills' scripts run in the tool's sandbox |
 
 The released toolbox version lists its skills **without a version**, so it serves each skill's default: a skill
 release or rollback is what the toolbox serves at once, with no new toolbox version. When agents see it depends on
 how they use the toolbox ([Agents on toolboxes](#agents-on-toolboxes)): hosted agents loading at startup, at their next
-container; hosted agents reading the toolbox on every request, at once; prompt agents, with their next agent version. A new toolbox version is created only when the toolbox itself changes (description, skill list). `tools:`
-is not supported yet: agents keep their tools in `agent.yaml`.
+container; hosted agents reading the toolbox on every request, and prompt agents, at once. A new toolbox version is
+created only when the toolbox itself changes (description, skill list, layout). `tools:` is not supported yet: agents
+keep their tools in `agent.yaml`.
+
+With `shell: true`, every toolbox version the pipeline creates also holds a **shell tool** named `skills`, whose
+environment lists the same skills (by skill ID, pinned to the same versions as the toolbox's skill list in a
+candidate, unpinned in the released version, so it follows each skill's default version).
+That is how prompt agents use the skills: the toolbox names them in the tool's description, and the model calls the
+tool with `prepare` and a skill name to load its `SKILL.md`, then `execute` to run its scripts in the tool's sandbox
+(network off). The shell environment, not the skill list, decides which version is served, so both are kept the same.
+Without it, a prompt agent on a toolbox with skills fails with `400 A user error occurred while executing a tool call`.
+Hosted agents read the skills as before and don't see the tool. Details and tests:
+[docs/prompt-agents-skills.md](docs/prompt-agents-skills.md).
 
 ### What the pipeline does
 
@@ -933,7 +952,7 @@ example a sample email address that has to be real), which stays visible in the 
 
 **Scripts.** A skill's scripts are code: review them as code. In the pipeline they run only in the script tests,
 offline. At run time they run where the agent runs them: a hosted agent in its own container (it downloads the skill
-or reads it through the toolbox), a prompt agent in Foundry's managed sandbox (the Copilot harness, preview). Scripts
+or reads it through the toolbox), a prompt agent in the toolbox's shell sandbox (network off). Scripts
 make no network calls (the scan stops them): anything a skill needs from outside goes through a tool, which goes
 through the gateway. In the sandbox, an egress policy (preview, an RAI policy's network control) can enforce this.
 
@@ -967,11 +986,11 @@ toolboxes: [expense-policy]
 
 | | Hosted agent | Prompt agent |
 |---|---|---|
-| What the pipeline does | sets `TOOLBOX_ENDPOINT` (and `TOOLBOX_NAME`, `TOOLBOX_NAMES`) in the version's environment | creates the version with the Copilot harness and the toolboxes' skills, each at its **current default version** |
-| Skill versions | the toolbox's: each skill's default version, as Foundry serves it | fixed in the agent version (Foundry stores the resolved version) |
-| A skill release reaches the agent | option 1: when Foundry starts a new container (e.g. the next agent version); option 2: on the next request | through a new agent version at the agent's next agent-deploy run (evaluated and approved like any change) |
-| Scripts run | option 1: in the agent's own container; option 2: not run (read only) | in Foundry's sandbox (the harness's shell) |
-| Requires | `toolboxes:`; the agent identity's role (below) | `toolboxes:` and `harness: microsoft_copilot_preview`, chosen when the agent is created; **the harness must be enabled for the subscription** |
+| What the pipeline does | sets `TOOLBOX_ENDPOINT` (and `TOOLBOX_NAME`, `TOOLBOX_NAMES`) in the version's environment | adds one MCP tool per toolbox to the version: the toolbox's endpoint (`<project endpoint>/toolboxes/<t>/mcp?api-version=v1`), `require_approval: never`, no connection |
+| Skill versions | the toolbox's: each skill's default version, as Foundry serves it | the same: each skill's default version |
+| A skill release reaches the agent | option 1: when Foundry starts a new container (e.g. the next agent version); option 2: on the next request | on the next request (no new agent version) |
+| Scripts run | option 1: in the agent's own container; option 2: not run (read only) | in the toolbox's shell sandbox (network off) |
+| Requires | `toolboxes:`; the agent identity's role (below) | `toolboxes:` with `shell: true` only: no harness, no role, any model (native or the admin connected model) |
 
 **Hosted agents: two ways to use the toolbox's skills.** Both read the toolbox with the agent's own identity and get
 what Foundry serves (each skill's default version); neither has a refresh of its own. Pick per use case:
@@ -1007,15 +1026,22 @@ agent = Agent(client=FoundryChatClient(...), instructions=INSTRUCTIONS, tools=[t
 read once per container (like option 1, without scripts). The approval switches are needed because a hosted agent
 runs unattended (no one approves tool calls).
 
-**Prompt agents.** Prompt agents use skills only through the Copilot harness (preview): without it Foundry stores the
-skill reference but the model doesn't use it (checked in dev). In this subscription Foundry refuses to create
-harness agents ("not enabled for this subscription"), so `validate` asks for `harness: microsoft_copilot_preview`
-and deploy then fails with Foundry's message until the harness is enabled. agent-deploy's triggers leave out `skills/`
-and `toolboxes/`: a prompt agent on a toolbox gets a new skill version at its next agent-deploy run (a manual run or
-any change to the project's agents).
+**Prompt agents** (example: `projects/proj-default/agents/expense-policy-agent/`, on toolbox `expense-policy` with
+`shell: true`). The toolbox is an ordinary MCP tool
+of the agent; its skills shell tool (above) lists the skills. The model loads a skill when the question matches its
+description (or the instructions say to use it), follows it and runs its scripts in the sandbox. Checked in dev with
+the native and the admin connected model: `expense-claim-check` loaded, `check_claim.py` run, answer from the
+script's result. No Copilot harness (not enabled for this subscription) and no `harness:` key (`validate` refuses
+it). Because the tool is the toolbox's consumer endpoint, a skill release or rollback reaches the agent on its next
+request, without a new agent version: the skill is gated by its own tests and approval in skills-release, and the
+agent's tests and evaluation run with the skills of the day at its next agent-deploy. A conversation in progress keeps
+the skill text it already loaded. Requires toolboxes with `shell: true` (`validate` checks it), released by
+skills-release: deploy stops with a message if the toolbox's default version in Foundry has no shell tool yet (merge
+`shell: true`, approve skills-release, then run agent-deploy).
 
-**The agent's identity needs Foundry User on the Foundry project** to read its toolboxes (each agent has its own Entra
-agent identity, `instance_identity` in Foundry). deploy checks it for every agent with `toolboxes` and, when it is
+**A hosted agent's identity needs Foundry User on the Foundry project** to read its toolboxes (each agent has its own
+Entra agent identity, `instance_identity` in Foundry; a prompt agent's toolbox tool is called by Foundry and needs no
+role). deploy checks it for every hosted agent with `toolboxes` and, when it is
 missing, stops with the exact command for an owner (the pipeline makes no role assignments), then re-run the job:
 
 ```bash
