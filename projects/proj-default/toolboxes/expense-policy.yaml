@@ -4,3 +4,6 @@ name: expense-policy
 description: Expense policy skills for employee assistants (claim checks against the policy limits).
 skills:
   - expense-claim-check
+# Also serve the skills to prompt agents (expense-policy-agent): skills-release adds the skills shell tool. Hosted
+# agents (expense-claim-agent) read the skills as before.
+shell: true

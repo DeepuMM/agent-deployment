@@ -16,7 +16,8 @@ Layout (projects/<project>/):
   skills/<skill>/scripts/**        code the agent runs in its execution environment
   skills/<skill>/assets/**         other files (templates, samples)
   skills/<skill>/tests.yaml        release tests; not uploaded
-  toolboxes/<toolbox>.yaml         name, description, skills: the project skills it serves (each at its default version)
+  toolboxes/<toolbox>.yaml         name, description, skills: the project skills it serves (each at its default version);
+                                   shell: true to serve them to prompt agents too (below)
 
 Foundry behaviour this relies on (checked in dev): a skill version holds every file at its relative path and never
 changes; agents and toolboxes that don't pin a version get the skill's default version, so promoting or rolling back
@@ -24,6 +25,15 @@ is moving the default; a toolbox version has its own MCP endpoint (.../toolboxes
 candidates before anything changes for consumers (.../toolboxes/<t>/mcp serves the default toolbox version); skills/list
 returns the SHA-256 of every file. A skill's or toolbox's FIRST version is the default at once: a new skill or toolbox is
 in Foundry before approval, but no consumer uses it until a toolbox that consumers use references it.
+
+A toolbox with shell: true also holds a shell tool (SKILLS_SHELL) whose environment lists the same skills, by skill ID
+and version: that is how PROMPT agents use toolbox skills (no harness). shell: false (the default) is a toolbox for
+hosted agents only, exactly as before. The toolbox names the skills in the tool's
+description; the model calls it with action prepare and the skill's name, gets the SKILL.md and follows it (scripts
+run in the tool's sandbox, network off). The shell environment decides which skill version is served (the toolbox's
+skills list does not), so both are pinned to the same versions. Without the shell tool, a prompt agent on a toolbox
+with skills fails (400 "A user error occurred while executing a tool call"). Hosted agents read the skills as before
+(skills/list, resources/read) and don't see the tool. See docs/prompt-agents-skills.md.
 """
 import glob
 import hashlib
@@ -96,9 +106,16 @@ def toolboxes(project):
     return out
 
 
+SKILLS_SHELL = "skills"   # the toolbox's shell tool that serves its skills to prompt agents (module docstring)
+
+
 def toolbox_definition(t):
-    """What a toolbox version holds, for the pipeline's change detection."""
-    return {"description": t.get("description", ""), "skills": sorted(t.get("skills") or [])}
+    """What a toolbox version holds, for the pipeline's change detection. shell only when true, so a toolbox without
+    it keeps the definition (and version) it had before the option existed."""
+    d = {"description": t.get("description", ""), "skills": sorted(t.get("skills") or [])}
+    if t.get("shell") is True:
+        d["shell"] = SKILLS_SHELL
+    return d
 
 
 # ----------------------------------------------------------------------------- validate, scan, script tests (offline)
@@ -166,7 +183,9 @@ def validate(projects):
                     errors.append(f"{scope}: skill {s} is not in projects/{p}/skills/")
             if t.get("tools"):
                 errors.append(f"{scope}: tools: is not supported yet (agents keep their tools in agent.yaml)")
-            extra = set(t) - {"name", "description", "skills", "tools", "_file", "_stem"}
+            if "shell" in t and not isinstance(t["shell"], bool):
+                errors.append(f"{scope}: shell must be true or false (true: serve the skills to prompt agents too)")
+            extra = set(t) - {"name", "description", "skills", "tools", "shell", "_file", "_stem"}
             if extra:
                 errors.append(f"{scope}: unknown keys {sorted(extra)}")
     if errors:
@@ -318,10 +337,18 @@ class Foundry:
     def toolbox_version(self, name, version):
         return self.call("GET", f"/toolboxes/{name}/versions/{version}").json()
 
-    def create_toolbox_version(self, name, description, skills, metadata):
-        body = {"description": description, "tools": [], "metadata": metadata,
-                "skills": [{"type": "skill_reference", "name": s, **({"version": str(v)} if v else {})}
-                           for s, v in skills]}
+    def create_toolbox_version(self, name, description, skills, metadata, shell=False):
+        """skills: [(name, version or None)]. With shell, also the shell tool that serves them to prompt agents
+        (module docstring), pinned to the same versions."""
+        def ver(v):
+            return {"version": str(v)} if v else {}
+        tools = []
+        if shell:
+            tools = [{"type": "shell", "name": SKILLS_SHELL, "environment": {
+                "type": "container_auto", "network_policy": {"type": "disabled"},
+                "skills": [{"type": "skill_reference", "skill_id": self.skill(s)["id"], **ver(v)} for s, v in skills]}}]
+        body = {"description": description, "metadata": metadata, "tools": tools,
+                "skills": [{"type": "skill_reference", "name": s, **ver(v)} for s, v in skills]}
         return self.call("POST", f"/toolboxes/{name}/versions", json=body).json()
 
     def set_toolbox_default(self, name, version):
@@ -429,7 +456,8 @@ def candidate(project):
         if entry["changed"]:
             pinned = [(s, state["skills"][s]["version"]) for s in definition["skills"]]
             v = f.create_toolbox_version(name, t["description"], pinned, {
-                "pipeline": RELEASE, "kind": "candidate", "git_commit": commit, "definition_sha256": def_sha})
+                "pipeline": RELEASE, "kind": "candidate", "git_commit": commit, "definition_sha256": def_sha},
+                shell=t.get("shell") is True)
             entry.update(candidate=str(v["version"]), new_toolbox=cur is None)
             # What the candidate serves must be Git, file by file; then the skills' tests through it.
             served = f.served(name, entry["candidate"])
@@ -502,13 +530,14 @@ def promote(project):
         e = state["toolboxes"].get(t["name"]) or {}
         if not e.get("changed"):
             continue
-        # The released toolbox version references its skills without a version: they follow each skill's default,
-        # so a skill release or rollback reaches the toolbox's consumers without a new toolbox version. A new one
-        # only when the toolbox itself changed (description, skill list).
+        # The released toolbox version references its skills without a version (and in its shell tool, if any):
+        # they follow each skill's default (checked in dev for the shell tool too), so a skill release or rollback
+        # reaches the toolbox's consumers, prompt agents included, without a new toolbox version. A new one only when
+        # the toolbox itself changed (description, skill list, layout).
         if e["definition_changed"]:
             v = f.create_toolbox_version(t["name"], t["description"], [(s, None) for s in e["skills"]], {
                 "pipeline": RELEASE, "kind": "release", "git_commit": commit,
-                "definition_sha256": e["definition_sha256"]})
+                "definition_sha256": e["definition_sha256"]}, shell=t.get("shell") is True)
             f.set_toolbox_default(t["name"], v["version"])
             summary(f"- toolbox `{t['name']}`: default v{e['default'] or '–'} → **v{v['version']}**")
         f.delete_toolbox_version(t["name"], e["candidate"])
