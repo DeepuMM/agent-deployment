@@ -41,10 +41,11 @@ pii:
   regex:                        # what Language doesn't detect
     patterns: [THBankAccount, THBankAccountKeyword, THMobile]   # shared: templates/pii-patterns.yaml
     custom:                     # this agent only (example format: replace with the real employee ID format)
-      EmployeeId:
-        regex: '\bEMP-?\d{6}\b'
+      EmployeeId:               # the tag: [EmployeeId]
+        regex: '\bEMP-?\d{6}\b'   # the only part the gateway gets: EMP, optional dash, exactly 6 digits
+        # Tests of the regex, not deployed: ci checks them; the smoke test sends the first must_match after release.
         must_match: ["claim for employee EMP-123456", "EMP123456"]
-        must_not_match: ["EMP-12345", "TEMP-1234567"]
+        must_not_match: ["EMP-12345", "TEMP-1234567"]   # 5 digits; EMP inside TEMP with 7 digits
 
 docs_file: docs.md
 tests_file: tests.yaml
