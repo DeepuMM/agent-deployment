@@ -102,7 +102,7 @@ run "builds_connection_and_policy_from_registry" {
     error_message = "Connection should list the allowed model."
   }
   assert {
-    condition     = strcontains(azurerm_api_management_api_policy.models.xml_content, "name=\"model-tpm\" value=\"@(20000)\"")
+    condition     = strcontains(azurerm_api_management_api_policy.models.xml_content, "name=\"model-tpm\" value=\"@(60000)\"")
     error_message = "Policy should carry the project's token limit."
   }
   assert {
