@@ -19,7 +19,7 @@ models:
   # content_safety: not set: platform defaults (severity 4 per category, Prompt Shields on).
   allowed:
     - name: gpt-5.4-mini
-      tokens_per_minute: 20000             # share of the model's 250,000 TPM in test
+      tokens_per_minute: 60000             # share of the model's 250,000 TPM in test; raised from 20,000: the nightly evaluation (agents and judges) peaked above it and got 429s
       tokens_per_day: 2000000              # raised from 500,000 for the live-evaluation demo (judge calls share this budget)
 
 # Tools this project's agents may use: <owner project>/<tool>, published by the owner's tool-deploy pipeline and shared
