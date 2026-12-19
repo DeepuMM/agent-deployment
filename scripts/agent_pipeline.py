@@ -642,6 +642,9 @@ def validate_evals_v2(scope, folder, ev, agent_kind="prompt"):
 
     if not ev.get("judge_model"):
         errors.append(f"{scope}: evals judge_model is required")
+    if "code_evaluator_deployment" in ev:   # code evaluators now run as python graders (no deployment)
+        errors.append(f"{scope}: code_evaluator_deployment is no longer used (code and custom evaluators run as python "
+                      "graders, with no model deployment): remove it")
     rows, ids = 0, set()
     for ds in ev.get("datasets") or []:
         f = path(ds.get("path") or "")
@@ -673,6 +676,9 @@ def validate_evals_v2(scope, folder, ev, agent_kind="prompt"):
         if not name or name in names:
             errors.append(f"{scope}: every evaluator needs a unique name ({name!r})")
         names.add(name)
+        if kind in ("code", "custom") and not re.fullmatch(r"[a-z0-9][a-z0-9-]*", str(name or "")):
+            # python grader names: a dot, space or bracket makes Foundry fail the row with no result
+            errors.append(f"{scope}: evaluator {name}: a code or custom evaluator's name uses a-z, 0-9 and -")
         if kind not in EVAL_TYPES:
             errors.append(f"{scope}: evaluator {name}: type must be one of {sorted(EVAL_TYPES)}")
             continue

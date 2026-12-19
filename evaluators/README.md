@@ -46,8 +46,11 @@ evaluators:
 Where a file is stored does not decide where it runs; its `type` does: `builtin`, `prompt`, `rubric` and `code` run in
 Foundry (one run), `custom` runs in the pipeline on the same answers.
 
-**In Foundry.** At the start of each evaluation the pipeline registers each listed `prompt`, `code` and `rubric`
-evaluator in the Foundry project's evaluator catalog under its `ref`, as a new version only when the file changed.
+**In Foundry.** At the start of each evaluation the pipeline registers each listed `prompt` and `rubric` evaluator in
+the Foundry project's evaluator catalog under its `ref`, as a new version only when the file changed. A `code`
+evaluator is not registered: the pipeline sends its source inline in the evaluation as a python grader, which Foundry
+runs in the project without a model deployment (section 7). Its `ref` still names it (`platform-<name>` or
+`<agent>-<name>`).
 A shared evaluator is one catalog entry per Foundry project: every agent of that project that lists
 `platform-action-match` uses the same entry, and another project gets its own copy the first time one of its agents
 lists it. Custom evaluators are not registered (they run in the pipeline); with `publish_custom_to_foundry` their
@@ -261,8 +264,6 @@ File: `evals.yaml` in the agent's folder (`evals_file` in `agent.yaml`).
 schema: 2
 judge_model: platform-models/gpt-5.4-mini      # LLM judges, through the AI gateway (project budget)
 rubric_generation_model: gpt-5.4-mini          # one-off rubric authoring: a model deployment inside the project
-code_evaluator_deployment: gpt-5.4-mini        # Foundry runs code evaluators through this deployment's evals API,
-                                               # which the gateway does not offer; they call no model
 timeout_minutes: 75
 
 datasets:
@@ -317,7 +318,7 @@ alone qualify: `builtin`, `rubric`, and `prompt` evaluators whose prompt has no 
 `publish_custom_to_foundry` matters only for an agent with `custom` evaluators. Those run in the pipeline, so Foundry
 has no record of them unless the pipeline sends one. With `true`, after each evaluation the pipeline creates a run of
 the Foundry evaluation "`<agent>` custom evaluators (pipeline)". Each row carries the pipeline's scores, and a
-passthrough code evaluator (`pipeline-score-<name>`, one per custom evaluator) only reads that score back. Foundry
+passthrough python grader (one per custom evaluator, named after it) only reads that score back. Foundry
 stores and shows the scores; it computes nothing. That run gives you two things:
 
 | | `true` | `false` (default) |
@@ -471,8 +472,15 @@ add to the golden set.
 ## 7. Findings (dev, 2026-11-30 to 2026-12-01)
 
 - Rows sent to Foundry must be flat (section 1).
-- Code evaluators run through the evals API of their `deployment_name`, which the AI gateway does not offer: they use a
-  deployment inside the project. They call no model.
+- Code evaluators: a catalog code evaluator (`azure_ai_evaluator` with `deployment_name`) runs through the evals API of
+  that deployment. A plain name needs a model deployment in the agent account ("model resource is not found" without
+  one); the AI gateway connection (`<connection>/<model>`) sends the call to `<gateway>/models/<project>/openai/evals`,
+  which the gateway does not offer (404), and an `/openai/evals` route on the gateway would make Foundry copy the
+  evaluation and its rows into the models account (tested 2026-12-19). The pipeline therefore sends code evaluators,
+  and the passthrough of custom scores, as **python graders** (`{"type": "python", "source": ...}`): Foundry runs them
+  in the project with no deployment, and in an agent run they get the same input (`sample` empty; `item` with
+  `response`, `sample.tool_calls`, `sample.output_items`). Their names use a-z, 0-9 and `-`: a dot, space or bracket
+  fails the row with no result. LLM judges (builtin, prompt, rubric) keep the gateway connection.
 - Foundry's grader sometimes fails a whole evaluator in a run (`ProviderGradingError` on every row, no detail). The
   pipeline re-scores a code evaluator's failed rows from the recorded answers in a small run of their own (no agent
   calls); a judge that failed on every row re-runs the whole Foundry run once. Rows still failing show as grader errors.
