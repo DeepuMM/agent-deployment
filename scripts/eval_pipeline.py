@@ -8,9 +8,9 @@
                                               `live`): Foundry scores a sample of its production answers; an agent
                                               without `live` has its rule switched off
 
-Per agent and version: register the Foundry evaluators the config uses (prompt, rubric, code) when they changed → ONE
+Per agent and version: register the Foundry evaluators the config uses (prompt, rubric) when they changed → ONE
 Foundry run: the agent answers each golden row once and every builtin / prompt / rubric / code evaluator scores that
-answer → the `custom` evaluators run here, on exactly those answers → one gate: pass rate per evaluator against
+answer (code evaluators as python graders, their source inline: no model deployment in the agent account) → the `custom` evaluators run here, on exactly those answers → one gate: pass rate per evaluator against
 gate.min_pass_rate, and no drop beyond gate.max_regression against the previous run → GitHub summary, per-row results in
 .pipeline/eval-results/, custom scores stored in Foundry as their own run. Agents without `schema: 2` keep the existing
 gate (agent_pipeline.py evaluate).
@@ -106,7 +106,7 @@ def register_evaluators(project, a):
     ev_cfg = a["evals"]
     for ev in ev_cfg["evaluators"]:
         kind, ref = ev["type"], ev.get("ref")
-        if kind not in ("prompt", "code", "rubric"):
+        if kind not in ("prompt", "rubric"):   # code evaluators are sent inline as python graders (criteria)
             continue
         latest = latest_evaluator(project, ref)
         current = (latest.as_dict().get("definition") or {}) if latest else {}
@@ -123,11 +123,6 @@ def register_evaluators(project, a):
                                                "ground_truth": {"type": "string"}}},
                 "metrics": {"custom_prompt": {"type": "ordinal", "desirable_direction": "increase",
                                               "min_value": 1, "max_value": 5}}}
-        elif kind == "code":
-            text = read(a["base"], ev["source"])
-            if current.get("code_text") == text:
-                continue
-            definition = code_definition(text)
         else:   # rubric: generated once from the brief (authoring); delete the evaluator in Foundry to regenerate
             if not latest:
                 summary(f"- evaluator `{ref}`: generating the rubric from `{ev['source']}`")
@@ -157,26 +152,28 @@ def register_evaluators(project, a):
         summary(f"- evaluator `{ref}`: registered version {v.version}")
 
 
-def code_definition(text):
-    return {"type": EvaluatorDefinitionType.CODE, "code_text": text,
-            "init_parameters": {"type": "object", "required": ["deployment_name", "pass_threshold"],
-                                "properties": {"deployment_name": {"type": "string"}, "pass_threshold": {"type": "number"}}},
-            "data_schema": {"type": "object", "required": ["item"], "properties": {"item": {"type": "object"}}},
-            "metrics": {"result": {"type": "continuous", "desirable_direction": "increase",
-                                   "min_value": 0.0, "max_value": 1.0}}}
+def python_grader(name, code, threshold):
+    """A code evaluator as a python grader: its source inline, run by Foundry in the project. Unlike a catalog code
+    evaluator (azure_ai_evaluator + deployment_name, run by that deployment's evals API) it needs no model deployment,
+    so the agent account keeps none; through the AI gateway connection the evals API is not found (404). In an agent
+    run it gets the same input: `sample` empty, `item` the row plus "response", "sample.tool_calls", ..."""
+    return {"type": "python", "name": name, "source": code, "pass_threshold": threshold}
 
 
-def criteria(ev_cfg, live=False):
+def criteria(a, live=False):
     """Testing criteria of the Foundry evaluation. live: the evaluators listed in `live`, on production answers
     (item.query / item.response, no golden row, so no ground truth)."""
+    ev_cfg = a["evals"]
     judge = ev_cfg["judge_model"]
-    code_dep = ev_cfg.get("code_evaluator_deployment", judge)   # code evaluators call no model; run via evals API
     qr = {"query": "{{item.query}}", "response": "{{item.response}}" if live else "{{sample.output_text}}"}
     wanted = set((ev_cfg.get("live") or {}).get("evaluators") or [])
     out = []
     for ev in ev_cfg["evaluators"]:
         kind = ev["type"]
         if kind not in FOUNDRY_TYPES or (live and ev["name"] not in wanted):
+            continue
+        if kind == "code":
+            out.append(python_grader(ev["name"], read(a["base"], ev["source"]), ev.get("threshold", 1.0)))
             continue
         c = {"type": "azure_ai_evaluator", "name": ev["name"], "evaluator_name": ev["ref"]}
         if kind == "builtin":
@@ -186,11 +183,9 @@ def criteria(ev_cfg, live=False):
         elif kind == "prompt":
             c["initialization_parameters"] = {"deployment_name": judge, "threshold": ev.get("threshold", 3)}
             c["data_mapping"] = qr if live else dict(qr, ground_truth="{{item.ground_truth}}")
-        elif kind == "rubric":
+        else:   # rubric
             c["initialization_parameters"] = {"deployment_name": judge}
             c["data_mapping"] = qr
-        else:
-            c["initialization_parameters"] = {"deployment_name": code_dep, "pass_threshold": ev.get("threshold", 1.0)}
         out.append(c)
     return out
 
@@ -231,6 +226,17 @@ def wait(oai, eval_id, run_id, limit):
             return r
         time.sleep(15)
     sys.exit(f"evaluation run {run_id} timed out")
+
+
+def previous_run(oai, a, current, skip):
+    """The agent's latest completed gate run: in the current evaluation first, then in earlier ones of the same name."""
+    evals = [e for e in oai.evals.list(limit=100)
+             if (e.metadata or {}).get("agent") == a["name"] and e.name == current.name and e.id != current.id]
+    for e in [current] + sorted(evals, key=lambda e: -(e.created_at or 0)):
+        for r in oai.evals.runs.list(eval_id=e.id, order="desc", limit=20).data:
+            if r.id not in skip and r.status == "completed":
+                return r
+    return None
 
 
 def answer_text(it):
@@ -278,7 +284,7 @@ def rescore_code(oai, a, names, cases, results):
                                                       "sample.output_items", "agent_name", "agent_version",
                                                       "response_id", "trace_id")
     schema = {"type": "object", "required": ["id"], "properties": {k: {"type": "string"} for k in keys}}
-    crit = [c for c in criteria(a["evals"]) if c["name"] in names]
+    crit = [c for c in criteria(a) if c["name"] in names]
     ev = find_or_create_eval(oai, a, f"{a['name']} code evaluators (re-score)", crit, schema, include_sample=False)
     rows = []
     for c in cases:
@@ -421,12 +427,10 @@ def run_custom(oai, a, cases):
 
 
 def publish_custom(project, oai, a, custom, cases, version):
-    """Custom scores into Foundry: a run whose rows already carry the scores, read by one passthrough code evaluator
+    """Custom scores into Foundry: a run whose rows already carry the scores, read by one passthrough python grader
     per custom evaluator. Foundry stores and shows them; it does not compute them."""
-    code_dep = a["evals"].get("code_evaluator_deployment", a["evals"]["judge_model"])
     crit = []
     for name in custom:
-        ref = f"pipeline-score-{name}"
         code = (f'def grade(sample: dict, item: dict) -> float:\n'
                 f'    """Passthrough of the score computed in the pipeline by the custom evaluator {name!r}."""\n'
                 f'    custom = (item or {{}}).get("custom") or {{}}\n'
@@ -434,14 +438,7 @@ def publish_custom(project, oai, a, custom, cases, version):
                 f'        import json\n'
                 f'        custom = json.loads(custom)\n'
                 f'    return float(custom.get({name!r}, 0.0))\n')
-        latest = latest_evaluator(project, ref)
-        if not latest or (latest.as_dict().get("definition") or {}).get("code_text") != code:
-            project.evaluators.create_version(name=ref, headers=PREVIEW, evaluator_version={
-                "name": ref, "display_name": f"{name} (pipeline)", "categories": [EvaluatorCategory.QUALITY],
-                "description": f"Score computed in the pipeline by the custom evaluator {name}; stored for reporting",
-                "definition": code_definition(code)})
-        crit.append({"type": "azure_ai_evaluator", "name": name, "evaluator_name": ref,
-                     "initialization_parameters": {"deployment_name": code_dep, "pass_threshold": 0.5}})
+        crit.append(python_grader(name, code, 0.5))
     schema = {"type": "object", "properties": {k: {"type": "string"} for k in ("id", "query", "response", "custom")}}
     ev = find_or_create_eval(oai, a, f"{a['name']} custom evaluators (pipeline)", crit, schema, include_sample=False)
     rows = []
@@ -466,7 +463,7 @@ def evaluate_agent(project, oai, a, version, mode):
     rows = rows_of(a)
     if len({r["id"] for r in rows}) != len(rows):
         sys.exit(f"{a['name']}: dataset ids must be unique")
-    gate_eval = find_or_create_eval(oai, a, f"{a['name']} golden-set gate", criteria(ev_cfg), ITEM_SCHEMA, True)
+    gate_eval = find_or_create_eval(oai, a, f"{a['name']} golden-set gate", criteria(a), ITEM_SCHEMA, True)
     ds = ev_cfg["datasets"][0]
     types = {e["name"]: e["type"] for e in ev_cfg["evaluators"]}
     tried = []
@@ -518,12 +515,12 @@ def evaluate_agent(project, oai, a, version, mode):
     custom = run_custom(oai, a, cases)
     results.update(custom)
 
-    # baseline: the previous completed run of this evaluation, and of the custom evaluators' evaluation
+    # baseline: the previous completed run of this evaluation (or, after a change of evaluators made a new one, of the
+    # agent's earlier gate evaluation: evaluators both have keep their baseline), and of the custom evaluators' one
     base, base_version = {}, None
-    for r in oai.evals.runs.list(eval_id=gate_eval.id, order="desc", limit=20).data:
-        if r.id not in tried and r.status == "completed":
-            base, base_version = rates_of(r), (r.metadata or {}).get("agent_version")
-            break
+    prev_run = previous_run(oai, a, gate_eval, tried)
+    if prev_run:
+        base, base_version = rates_of(prev_run), (prev_run.metadata or {}).get("agent_version")
     custom_eval, custom_report = (None, None)
     if custom:
         prev = [e for e in oai.evals.list(limit=100)
@@ -602,7 +599,7 @@ def sync_live(project, oai, a):
             print(f"{a['name']}: no live evaluation configured")
         return
     register_evaluators(project, a)
-    crit = criteria(a["evals"], live=True)
+    crit = criteria(a, live=True)
     hosted = a.get("kind") == "hosted"
     key = sha(json.dumps(crit, sort_keys=True) + ("traces" if hosted else ""))
     ev = next((e for e in oai.evals.list(limit=100)
