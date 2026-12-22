@@ -11,7 +11,7 @@ projects/<project>/agents/<agent>/
   evals.yaml                 the config (section 2)
   eval/*.jsonl               golden datasets (section 1)
   eval/prompt/*.md           the agent's own prompt judges
-  eval/rubric/*.md           rubric briefs
+  eval/rubric/*.json         rubrics: weighted criteria and a pass mark (section 3, Rubrics)
   eval/custom/*.py           the agent's own custom evaluators
 evaluators/                  shared library, reused by any agent (platform-owned)
   prompt/*.md                answer-correctness (the answer against the row's ground truth)
@@ -50,7 +50,8 @@ Foundry (one run), `custom` runs in the pipeline on the same answers.
 the Foundry project's evaluator catalog under its `ref`, as a new version only when the file changed. A `code`
 evaluator is not registered: the pipeline sends its source inline in the evaluation as a python grader, which Foundry
 runs in the project without a model deployment (section 7). Its `ref` still names it (`platform-<name>` or
-`<agent>-<name>`).
+`<agent>-<name>`). A `rubric` is registered from its criteria file as it is, also with no model deployment (section 3,
+Rubrics).
 A shared evaluator is one catalog entry per Foundry project: every agent of that project that lists
 `platform-action-match` uses the same entry, and another project gets its own copy the first time one of its agents
 lists it. Custom evaluators are not registered (they run in the pipeline); with `publish_custom_to_foundry` their
@@ -263,7 +264,6 @@ File: `evals.yaml` in the agent's folder (`evals_file` in `agent.yaml`).
 # same answers. One gate over all of them.
 schema: 2
 judge_model: platform-models/gpt-5.4-mini      # LLM judges, through the AI gateway (project budget)
-rubric_generation_model: gpt-5.4-mini          # one-off rubric authoring: a model deployment inside the project
 timeout_minutes: 75
 
 datasets:
@@ -276,8 +276,7 @@ evaluators:
   - {name: answer-correctness,  type: prompt,  ref: eval-poc-agent-answer-correctness,  source: eval/prompt/answer-correctness.md,  threshold: 3}
   - {name: answer-completeness, type: prompt,  ref: eval-poc-agent-answer-completeness, source: eval/prompt/answer-completeness.md, threshold: 3}
   - {name: helpfulness,         type: prompt,  ref: eval-poc-agent-helpfulness,         source: eval/prompt/helpfulness.md,         threshold: 3}
-  - {name: tone-rubric,         type: rubric,  ref: eval-poc-agent-tone-rubric,         source: eval/rubric/tone-brief.md,
-     exclude_criteria: [general_quality]}     # tone and form only: facts are judged against the ground truth above
+  - {name: tone-rubric,         type: rubric,  ref: eval-poc-agent-tone-rubric,         definition: eval/rubric/tone-rubric.json}  # tone and form only
   - {name: action-match,        type: code,    ref: platform-action-match,   source: evaluators/code/action_match.py,   threshold: 1.0}
   - {name: link-match,          type: code,    ref: platform-link-match,     source: evaluators/code/link_match.py,     threshold: 1.0}
   - {name: transfer-match,      type: code,    ref: platform-transfer-match, source: evaluators/code/transfer_match.py, threshold: 1.0}
@@ -338,9 +337,10 @@ Fields of an evaluator entry:
 | `type` | where and how it runs (section 3) |
 | `ref` | the evaluator's name in the project's Foundry evaluator catalog (`builtin.*` for Microsoft's); registered by the pipeline when its file changes |
 | `source` | the file in the repository it is registered from |
+| `definition` | `rubric` only: the rubric's criteria file (`eval/rubric/<name>.json`), registered as it is (section 3, Rubrics) |
 | `threshold` | the pass mark for one row |
 | `path`, `kwargs` | `custom` only: the Python class to load and its arguments (the same shape as deepeval entries) |
-| `exclude_criteria` | `rubric` only: generated criteria to remove (a new rubric version without them). Foundry always adds `general_quality`, which judges content again; exclude it for a tone-only rubric |
+| `exclude_criteria` | generated rubrics only (`source:` a brief): generated criteria to remove. With `definition`, delete the criterion from the file instead |
 
 ## 3. Evaluator types
 
@@ -348,7 +348,7 @@ Fields of an evaluator entry:
 |---|---|---|---|---|
 | `builtin` | Foundry | none | Microsoft evaluator, for example `builtin.relevance`, `builtin.violence` | 1–5 (safety 0–7) |
 | `prompt` | Foundry, judge model through the gateway | `eval/prompt/<name>.md` | a judge prompt with `{{query}}`, `{{response}}`, `{{ground_truth}}`, ending with the JSON output `{"result": <1-5>, "reason": "..."}` | 1–5 |
-| `rubric` | Foundry, judge model through the gateway | `eval/rubric/<name>.md` | a plain-text brief; Foundry generates weighted criteria from it once. Tone and form only, never facts: the rubric does not see the ground truth | 0–1 |
+| `rubric` | Foundry, judge model through the gateway | `eval/rubric/<name>.json` | weighted criteria and a pass mark, registered as they are (see Rubrics below). Tone and form only, never facts: the rubric does not see the ground truth | 0–1 |
 | `code` | Foundry's Python sandbox | `evaluators/code/<name>.py` | `def grade(sample: dict, item: dict) -> float`, returning 0–1. For agent runs everything is in `item`: the answer (`item["response"]`), tool calls, the expected outcome (`item["expected"]`, a JSON string). No network. See "Writing evaluators" | 0–1 |
 | `custom` | the pipeline | `evaluators/custom/<module>.py` or `eval/custom/<module>.py` | a deepeval-style class: `__init__(threshold, **kwargs)`, `measure(case, llm=None)`, then `.score`, `.reason`, `.success`. `case` holds the row, the answer, tool calls, tokens, latency and the call's telemetry; `llm` calls the judge model through the gateway. See "Writing evaluators" | any |
 
@@ -390,6 +390,42 @@ class LanguageAndToneMetric:
         return self.score
 ```
 
+### Rubrics
+
+A rubric is a list of weighted criteria and a pass mark, kept in Git as `eval/rubric/<name>.json` and listed with
+`definition:`. The pipeline registers it in the project's evaluator catalog as it is, and a new version only when the
+file changes, so the agent account needs no model deployment. In each run the judge model (`judge_model`, through the
+gateway) marks every criterion for each answer; the weighted marks give one score from 0 to 1, and the answer passes at
+`pass_threshold`.
+
+```json
+{
+  "description": "tone-rubric: how the assistant speaks to customers, never whether its facts are right",
+  "pass_threshold": 0.5,
+  "dimensions": [
+    {"id": "language_alignment", "weight": 9, "always_applicable": false,
+     "description": "The response matches the customer's dominant language; Thai replies use polite particles."},
+    {"id": "next_step_clarity", "weight": 4, "always_applicable": false,
+     "description": "When follow-up is needed, the response ends with one clear and actionable next step."}
+  ]
+}
+```
+
+| Field | Meaning |
+|---|---|
+| `dimensions[].id` | the criterion's name: a-z, 0-9 and `_`, unique in the file |
+| `dimensions[].description` | what the judge checks, in one sentence |
+| `dimensions[].weight` | its share of the score, relative to the other criteria (a positive number) |
+| `dimensions[].always_applicable` | `false`: the judge skips the criterion when it does not apply to the answer (a refusal criterion on a banking question) |
+| `pass_threshold` | the score from 0 to 1 an answer needs (default 0.5) |
+
+Writing the first version: write the criteria by hand, or generate a draft once in a sandbox project that has a model
+deployment (Foundry's rubric generation from a plain-text brief, for example `eval/rubric/tone-brief.md`), export it and
+review it in a pull request like any other change. `projects/models-demo/agents/eval-poc-agent/eval/rubric/tone-rubric.json`
+is exported from the rubric Foundry generated in models-demo. `validate` checks the file (ids, weights, pass mark).
+A rubric listed with `source:` (a brief) is still generated in the project on first use; that needs
+`rubric_generation_model`, a model deployment in the project, so agent accounts use `definition:`.
+
 ## 4. Agent reply contract (for the exact checks)
 
 ```json
@@ -417,7 +453,7 @@ Per agent version:
 
 ```text
 1. register evaluators   prompt / code: a new version in the project's evaluator catalog when the file changed
-                         rubric: generated once from the brief (delete it in Foundry to regenerate)
+                         rubric: a new version when its criteria file changed (no model deployment)
 2. Foundry run           ONE run: the agent answers each row ONCE; every builtin / prompt / rubric / code evaluator
                          scores that same answer (rows sent flat, section 1)
 3. custom                the pipeline runs the custom evaluators on exactly those answers (no new agent calls)
@@ -489,9 +525,12 @@ add to the golden set.
 - A rubric without the ground truth must judge tone and form only; a brief that mentions facts makes it penalise correct
   facts it cannot check.
 - Rubric generation always adds a `general_quality` criterion ("other important quality factors", always applicable)
-  that marks down content even with a tone-only brief: `exclude_criteria: [general_quality]`.
-- Rubric generation needs a model deployment inside the project; a written brief works, the agent as a source tripped
-  the jailbreak filter.
+  that marks down content even with a tone-only brief: leave it out of the criteria file.
+- Rubric generation needs a model deployment inside the project: through the AI gateway connection
+  (`platform-models/<model>`) the generation job fails with NotFound. Agent accounts keep no model deployment, so rubrics
+  are kept in Git as criteria files and registered as they are; generate a first draft in a sandbox project if needed
+  (Rubrics, section 3). Scoring with a rubric goes through the gateway like every other judge. A written brief works
+  as a source; the agent as a source tripped the jailbreak filter.
 - 10 rows × 9 Foundry evaluators took about 35 minutes; every judge call uses the project's gateway token budget, so
   evaluation needs its own budget in production.
 - Prompt-based and code-based evaluators are in preview (`Foundry-Features: Evaluations=V1Preview`); rubric and builtin

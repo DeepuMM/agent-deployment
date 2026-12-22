@@ -102,6 +102,28 @@ def latest_evaluator(project, name):
     return max(versions, key=lambda v: int(v.version)) if versions else None
 
 
+RUBRIC_INIT = {"type": "object", "required": ["model"], "properties": {
+    "model": {"type": "string", "description": "Model deployment name for the LLM judge"},
+    "threshold": {"type": "number", "minimum": 0.0, "maximum": 1.0, "default": 0.5,
+                  "description": "Normalized rubric score required to pass"}}}
+RUBRIC_DATA = {"type": "object", "required": [], "properties": {
+    "query": {"type": "string", "description": "User query (turn mode)"},
+    "response": {"type": "string", "description": "Agent response (turn mode)"},
+    "messages": {"type": "array", "description": "Conversation messages (conversation mode)"},
+    "tool_definitions": {"type": "array", "description": "Tool definitions available to the agent"}}}
+
+
+def rubric_definition(ref, spec):
+    """A rubric evaluator from its file in Git (eval/rubric/<name>.json): weighted criteria and a pass mark. Saved in
+    the catalog as it is, with no generation, so the agent account needs no model deployment. Same shape as the
+    rubrics Foundry generates (exported from models-demo, 2026-12-22)."""
+    return {"type": EvaluatorDefinitionType.RUBRIC, "dimensions": spec["dimensions"],
+            "pass_threshold": float(spec.get("pass_threshold", 0.5)), "init_parameters": RUBRIC_INIT,
+            "data_schema": RUBRIC_DATA,
+            "metrics": {ref: {"type": "continuous", "desirable_direction": "increase", "min_value": 0.0,
+                              "max_value": 1.0, "is_primary": True}}}
+
+
 def register_evaluators(project, a):
     ev_cfg = a["evals"]
     for ev in ev_cfg["evaluators"]:
@@ -123,7 +145,18 @@ def register_evaluators(project, a):
                                                "ground_truth": {"type": "string"}}},
                 "metrics": {"custom_prompt": {"type": "ordinal", "desirable_direction": "increase",
                                               "min_value": 1, "max_value": 5}}}
-        else:   # rubric: generated once from the brief (authoring); delete the evaluator in Foundry to regenerate
+        elif ev.get("definition"):   # rubric from its file in Git: no generation, no model in the agent account
+            spec = json.loads(read(a["base"], ev["definition"]))
+            if (current.get("dimensions") == spec["dimensions"]
+                    and float(current.get("pass_threshold", 0.5)) == float(spec.get("pass_threshold", 0.5))):
+                continue
+            v = project.evaluators.create_version(name=ref, headers=PREVIEW, evaluator_version={
+                "name": ref, "display_name": ev["name"], "categories": [EvaluatorCategory.QUALITY],
+                "description": spec.get("description") or f"{ev['name']} (from {ev['definition']})",
+                "definition": rubric_definition(ref, spec)})
+            summary(f"- evaluator `{ref}`: registered version {v.version} from `{ev['definition']}`")
+            continue
+        else:   # rubric from a brief: generated once (needs rubric_generation_model, a deployment in the project)
             if not latest:
                 summary(f"- evaluator `{ref}`: generating the rubric from `{ev['source']}`")
                 project.evaluators.begin_create_generation_job(
