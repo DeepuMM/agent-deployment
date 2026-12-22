@@ -4,7 +4,6 @@
 # that it used the skill (the script's totals) and the rules (never approve, decline off-topic questions).
 schema: 2
 judge_model: proj-default-models/gpt-5.4-mini   # platform model through the project's AI Gateway connection
-code_evaluator_deployment: gpt-5.4-mini         # Foundry stores the custom scores through this deployment
 timeout_minutes: 60
 
 datasets:
