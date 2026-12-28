@@ -632,6 +632,37 @@ def validate_tools(n, p):
 EVAL_TYPES = {"builtin", "prompt", "rubric", "code", "custom"}
 
 
+def rubric_file_errors(file):
+    """A rubric definition file (eval/rubric/<name>.json): {"description", "pass_threshold", "dimensions": [{"id",
+    "description", "weight", "always_applicable"}]}, the shape Foundry saves a rubric in."""
+    if not os.path.isfile(file):
+        return []   # reported as not found by the caller
+    try:
+        spec = json.load(open(file, encoding="utf-8"))
+    except ValueError as e:
+        return [f"{os.path.basename(file)} is not valid JSON ({e})"]
+    errs, dims = [], spec.get("dimensions") if isinstance(spec, dict) else None
+    if not isinstance(dims, list) or not dims:
+        return [f"{os.path.basename(file)}: dimensions must be a non-empty list"]
+    ids = set()
+    for d in dims:
+        did = d.get("id") if isinstance(d, dict) else None
+        if not isinstance(did, str) or not re.fullmatch(r"[a-z][a-z0-9_]*", did) or did in ids:
+            errs.append(f"{os.path.basename(file)}: each dimension needs a unique id in a-z, 0-9 and _ ({did!r})")
+            continue
+        ids.add(did)
+        if not isinstance(d.get("description"), str) or not d["description"].strip():
+            errs.append(f"{os.path.basename(file)}: dimension {did}: description is required")
+        if not isinstance(d.get("weight"), (int, float)) or isinstance(d.get("weight"), bool) or d["weight"] <= 0:
+            errs.append(f"{os.path.basename(file)}: dimension {did}: weight must be a positive number")
+        if not isinstance(d.get("always_applicable", False), bool):
+            errs.append(f"{os.path.basename(file)}: dimension {did}: always_applicable is true or false")
+    thr = spec.get("pass_threshold", 0.5)
+    if not isinstance(thr, (int, float)) or isinstance(thr, bool) or not 0 < float(thr) <= 1:
+        errs.append(f"{os.path.basename(file)}: pass_threshold must be in (0, 1]")
+    return errs
+
+
 def validate_evals_v2(scope, folder, ev, agent_kind="prompt"):
     """evals.yaml with schema: 2 (evaluators/README.md). Paths under evaluators/ are the shared library at the
     repository root, others are relative to the agent's folder."""
@@ -642,6 +673,9 @@ def validate_evals_v2(scope, folder, ev, agent_kind="prompt"):
 
     if not ev.get("judge_model"):
         errors.append(f"{scope}: evals judge_model is required")
+    if "code_evaluator_deployment" in ev:   # code evaluators now run as python graders (no deployment)
+        errors.append(f"{scope}: code_evaluator_deployment is no longer used (code and custom evaluators run as python "
+                      "graders, with no model deployment): remove it")
     rows, ids = 0, set()
     for ds in ev.get("datasets") or []:
         f = path(ds.get("path") or "")
@@ -673,6 +707,9 @@ def validate_evals_v2(scope, folder, ev, agent_kind="prompt"):
         if not name or name in names:
             errors.append(f"{scope}: every evaluator needs a unique name ({name!r})")
         names.add(name)
+        if kind in ("code", "custom") and not re.fullmatch(r"[a-z0-9][a-z0-9-]*", str(name or "")):
+            # python grader names: a dot, space or bracket makes Foundry fail the row with no result
+            errors.append(f"{scope}: evaluator {name}: a code or custom evaluator's name uses a-z, 0-9 and -")
         if kind not in EVAL_TYPES:
             errors.append(f"{scope}: evaluator {name}: type must be one of {sorted(EVAL_TYPES)}")
             continue
@@ -684,18 +721,30 @@ def validate_evals_v2(scope, folder, ev, agent_kind="prompt"):
             continue
         if not e.get("ref") or (kind == "builtin") != str(e["ref"]).startswith("builtin."):
             errors.append(f"{scope}: evaluator {name}: ref is required (builtin.<name> for builtin evaluators only)")
+        if kind == "rubric" and bool(e.get("definition")) == bool(e.get("source")):
+            errors.append(f"{scope}: evaluator {name}: a rubric needs either definition (its criteria in Git, "
+                          "recommended) or source (a brief Foundry generates it from), not both")
+            continue
+        if kind == "rubric" and e.get("definition"):
+            errors += [f"{scope}: evaluator {name}: {m}" for m in rubric_file_errors(path(e["definition"]))]
+            if e.get("exclude_criteria") is not None:
+                errors.append(f"{scope}: evaluator {name}: exclude_criteria is for generated rubrics; remove the "
+                              "criterion from the definition file instead")
+        file = e.get("definition") or e.get("source") or ""
         if kind != "builtin" and e.get("ref"):   # the catalog name says who owns it (evaluators/README.md, Names)
-            shared, agent = str(e.get("source") or "").startswith("evaluators/"), os.path.basename(folder)
+            shared, agent = str(file).startswith("evaluators/"), os.path.basename(folder)
             if shared and not e["ref"].startswith("platform-"):
                 errors.append(f"{scope}: evaluator {name}: a shared evaluator's ref starts with platform-")
             if not shared and not e["ref"].startswith(f"{agent}-"):
                 errors.append(f"{scope}: evaluator {name}: the agent's own evaluator's ref starts with {agent}-")
-        if kind != "builtin" and not os.path.isfile(path(e.get("source") or "")):
-            errors.append(f"{scope}: evaluator {name}: source {e.get('source')!r} not found")
+        if kind != "builtin" and not os.path.isfile(path(file)):
+            errors.append(f"{scope}: evaluator {name}: {'definition' if e.get('definition') else 'source'} "
+                          f"{file!r} not found")
         if e.get("exclude_criteria") is not None and (kind != "rubric" or not isinstance(e["exclude_criteria"], list)):
             errors.append(f"{scope}: evaluator {name}: exclude_criteria is a list, for rubric evaluators only")
-        if kind == "rubric" and not ev.get("rubric_generation_model"):
-            errors.append(f"{scope}: evaluator {name}: rubric_generation_model is required for rubric evaluators")
+        if kind == "rubric" and e.get("source") and not ev.get("rubric_generation_model"):
+            errors.append(f"{scope}: evaluator {name}: rubric_generation_model is required to generate a rubric from "
+                          "a brief (or give the rubric as a definition file)")
         if kind == "prompt" and e.get("source") and os.path.isfile(path(e["source"])):
             text = open(path(e["source"]), encoding="utf-8").read()
             if "{{response}}" not in text or '"result"' not in text:

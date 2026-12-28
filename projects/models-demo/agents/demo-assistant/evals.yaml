@@ -3,7 +3,6 @@
 # Platform test agent: no live evaluation.
 schema: 2
 judge_model: platform-models/gpt-5.4-mini      # LLM judges, through the AI gateway (project budget)
-code_evaluator_deployment: gpt-5.4-mini        # Foundry stores the custom scores through this deployment (publish_custom_to_foundry)
 timeout_minutes: 45
 
 datasets:
