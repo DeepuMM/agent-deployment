@@ -459,29 +459,31 @@ def run_custom(oai, a, cases):
     return out
 
 
+def custom_field(name):
+    """Item field carrying a custom evaluator's verdict ("pass" or "fail"): its name with '-' as '_'."""
+    return "verdict_" + name.replace("-", "_")
+
+
 def publish_custom(project, oai, a, custom, cases, version):
-    """Custom scores into Foundry: a run whose rows already carry the scores, read by one passthrough python grader
-    per custom evaluator. Foundry stores and shows them; it does not compute them."""
-    crit = []
-    for name in custom:
-        code = (f'def grade(sample: dict, item: dict) -> float:\n'
-                f'    """Passthrough of the score computed in the pipeline by the custom evaluator {name!r}."""\n'
-                f'    custom = (item or {{}}).get("custom") or {{}}\n'
-                f'    if isinstance(custom, str):\n'
-                f'        import json\n'
-                f'        custom = json.loads(custom)\n'
-                f'    return float(custom.get({name!r}, 0.0))\n')
-        crit.append(python_grader(name, code, 0.5))
-    schema = {"type": "object", "properties": {k: {"type": "string"} for k in ("id", "query", "response", "custom")}}
+    """Custom scores into Foundry: a run whose rows already carry each custom evaluator's verdict, read by one
+    string_check grader per evaluator (verdict == "pass"). Foundry stores and shows them; it computes nothing. A
+    string_check needs no python sandbox, where Foundry's ProviderGradingError came from. The row's "custom" field
+    keeps the pipeline's score and reason per evaluator, for reading in the portal (View JSON)."""
+    crit = [{"type": "string_check", "name": name, "input": "{{item.%s}}" % custom_field(name),
+             "reference": "pass", "operation": "eq"} for name in custom]
+    keys = ["id", "query", "response", "custom"] + [custom_field(n) for n in custom]
+    schema = {"type": "object", "properties": {k: {"type": "string"} for k in keys}}
     ev = find_or_create_eval(oai, a, f"{a['name']} custom evaluators (pipeline)", crit, schema, include_sample=False)
     rows = []
     for c in cases:
-        scores = {}
+        item = {"id": c["id"], "query": c["query"], "response": c["response"]}
+        detail = {}
         for name, by_id in custom.items():
-            cfg = next(e for e in a["evals"]["evaluators"] if e["name"] == name)
-            res, thr = by_id[c["id"]], float((cfg.get("kwargs") or {}).get("threshold", 1.0))
-            scores[name] = 1.0 if res["passed"] else min(0.49, float(res["score"] or 0) / max(thr, 1e-9) * 0.49)
-        rows.append({"item": {"id": c["id"], "query": c["query"], "response": c["response"], "custom": json.dumps(scores)}})
+            res = by_id[c["id"]]
+            item[custom_field(name)] = "pass" if res["passed"] else "fail"
+            detail[name] = {"score": res["score"], "passed": bool(res["passed"]), "reason": res.get("reason") or ""}
+        item["custom"] = json.dumps(detail, ensure_ascii=False)
+        rows.append({"item": item})
     run = oai.evals.runs.create(eval_id=ev.id, name=f"{a['name']} v{version} · custom (pipeline)",
                                 metadata={"agent_version": version, "pipeline": "agent-deployment"},
                                 data_source={"type": "jsonl", "source": {"type": "file_content", "content": rows}})
@@ -556,12 +558,15 @@ def evaluate_agent(project, oai, a, version, mode):
         base, base_version = rates_of(prev_run), (prev_run.metadata or {}).get("agent_version")
     custom_eval, custom_report = (None, None)
     if custom:
-        prev = [e for e in oai.evals.list(limit=100)
-                if (e.metadata or {}).get("agent") == a["name"] and "custom evaluators" in (e.name or "")]
-        if prev:
-            last = [r for r in oai.evals.runs.list(eval_id=prev[0].id, order="desc", limit=5).data if r.status == "completed"]
+        # newest first: a change of custom evaluators (or of how they are stored) makes a new Foundry evaluation
+        prev = sorted([e for e in oai.evals.list(limit=100)
+                       if (e.metadata or {}).get("agent") == a["name"] and "custom evaluators" in (e.name or "")],
+                      key=lambda e: e.created_at or 0, reverse=True)
+        for e in prev:
+            last = [r for r in oai.evals.runs.list(eval_id=e.id, order="desc", limit=5).data if r.status == "completed"]
             if last:
-                base.update(rates_of(last[0]))
+                base.update({n: v for n, v in rates_of(last[0]).items() if n in custom})
+                break
         if ev_cfg.get("publish_custom_to_foundry"):
             custom_eval, custom_report = publish_custom(project, oai, a, custom, cases, version)
 

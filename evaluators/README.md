@@ -316,9 +316,12 @@ alone qualify: `builtin`, `rubric`, and `prompt` evaluators whose prompt has no 
 
 `publish_custom_to_foundry` matters only for an agent with `custom` evaluators. Those run in the pipeline, so Foundry
 has no record of them unless the pipeline sends one. With `true`, after each evaluation the pipeline creates a run of
-the Foundry evaluation "`<agent>` custom evaluators (pipeline)". Each row carries the pipeline's scores, and a
-passthrough python grader (one per custom evaluator, named after it) only reads that score back. Foundry
-stores and shows the scores; it computes nothing. That run gives you two things:
+the Foundry evaluation "`<agent>` custom evaluators (pipeline)". Each row carries each custom evaluator's verdict
+(`verdict_<name>`: `pass` or `fail`), and a `string_check` grader (one per custom evaluator, named after it) only checks
+that verdict equals `pass`. The row's `custom` field keeps the pipeline's score and reason per evaluator (View JSON in
+the portal). Foundry stores and shows the results; it computes nothing. A `string_check` runs without Foundry's python
+sandbox, where the passthrough python graders used before failed whole evaluators with `ProviderGradingError`. That
+run gives you two things:
 
 | | `true` | `false` (default) |
 |---|---|---|
@@ -513,10 +516,13 @@ add to the golden set.
   one); the AI gateway connection (`<connection>/<model>`) sends the call to `<gateway>/models/<project>/openai/evals`,
   which the gateway does not offer (404), and an `/openai/evals` route on the gateway would make Foundry copy the
   evaluation and its rows into the models account (tested 2026-12-19). The pipeline therefore sends code evaluators,
-  and the passthrough of custom scores, as **python graders** (`{"type": "python", "source": ...}`): Foundry runs them
+  as **python graders** (`{"type": "python", "source": ...}`): Foundry runs them
   in the project with no deployment, and in an agent run they get the same input (`sample` empty; `item` with
   `response`, `sample.tool_calls`, `sample.output_items`). Their names use a-z, 0-9 and `-`: a dot, space or bracket
   fails the row with no result. LLM judges (builtin, prompt, rubric) keep the gateway connection.
+- Custom scores stored in Foundry (`publish_custom_to_foundry`) were first read back by passthrough python graders,
+  which hit the same `ProviderGradingError` on whole evaluators (dtx-gaip-agt-np-01, 2026-12-28); they now use
+  `string_check` graders on a `pass`/`fail` field, with no python sandbox.
 - Foundry's grader sometimes fails a whole evaluator in a run (`ProviderGradingError` on every row, no detail). The
   pipeline re-scores a code evaluator's failed rows from the recorded answers in a small run of their own (no agent
   calls); a judge that failed on every row re-runs the whole Foundry run once. Rows still failing show as grader errors.
